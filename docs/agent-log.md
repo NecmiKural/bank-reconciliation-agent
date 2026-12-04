@@ -139,3 +139,21 @@ Notable mistakes a coding agent made in this repository, and how they were caugh
 - **Proposed:** the review command printed "resolved" or "approved" before calling `db.resolve` or `db.review`, so a refused decision still showed a line saying it went through.
 - **How it was caught:** the owner's review of the pull request.
 - **What changed:** the command prints after the call returns. A test resolves with a refusal and finds no "resolved" line.
+
+## 2026-12-04: a resume kept a provider error as the line's answer
+
+- **Proposed:** the per-line agent stored every finished line, a line that ended in a provider error included. A run with an outage is invalid, but its resume found those lines already stored and never asked the model again, so the resumed run stayed invalid however often it was resumed.
+- **How it was caught:** the owner's review of the pull request.
+- **What changed:** a line that ends in a provider error is not stored. A test fails two lines with a connection error, finds neither stored and the run invalid, then resumes: the model is called once for each of those two lines and for no other, and the run is valid.
+
+## 2026-12-04: a resumed run reported the wall time of its last segment only
+
+- **Proposed:** `runstate.finish` added the segment's wall time to the stored total, but the summary kept the time of the segment that just ran. A resumed run, or a finished repeat summarized again, reported less than its stored agent wall time, and re-summarizing a finished run added to the stored total again.
+- **How it was caught:** the owner's review of the pull request.
+- **What changed:** `finish` adds a segment's time only while the run is running and returns the stored total, which the summary reports. A test resumes a run with a known stored time, finds the summary equal to the new stored total, then summarizes it again and finds the same value with the total unchanged.
+
+## 2026-12-04: `recon run --resume` queued a finished run's proposals again
+
+- **Proposed:** `recon run --resume` on a run that had already finished rebuilt the books and queued its proposals a second time. An unknown run id or a refused resume ended in a traceback.
+- **How it was caught:** the owner's review of the pull request.
+- **What changed:** `recon run --resume` refuses a finished run before it touches the books or the queue; `recon eval --resume` may still summarize one. An unknown run id and a refused resume exit with one line. Tests cover each, and the question refusal tests now assert which field differs, for the limit and the model too.

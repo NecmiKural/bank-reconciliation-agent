@@ -263,6 +263,8 @@ def _per_line_results(
     pending = [line for line in open_lines if line.id not in stored]
 
     def on_result(conn: Any, result: agent.LineResult) -> None:
+        if is_provider_error(result):
+            return  # a resume retries the line instead of keeping the outage
         with lock:
             snapshot = set(leaks)
         runstate.record(conn, run_id, result, snapshot)
@@ -406,7 +408,7 @@ def run_once(
             memory=(memory.business, memory.scope) if memory is not None else None,
         )
         if state is not None:
-            runstate.finish(conn, run_id, wall_ms)
+            wall_ms = runstate.finish(conn, run_id, wall_ms)
     _write_trace(trace_dir, run_id, state, rows, results)
     return Run(decisions, verdicts, results, leaks, statement, wall_ms, rows)
 

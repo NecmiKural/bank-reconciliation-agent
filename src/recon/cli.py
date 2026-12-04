@@ -71,12 +71,16 @@ def cmd_baseline(args: argparse.Namespace) -> None:
     print(json.dumps(score.score(ds.labels, decisions), indent=2))
 
 
-def _stored_config(run_id: str | None) -> runstate.RunConfig | None:
+def _stored_run(run_id: str | None) -> tuple[runstate.RunConfig | None, str | None]:
     if not run_id:
-        return None
+        return None, None
     with db.connect() as conn:
-        stored, _status = runstate.load(conn, run_id)
-    return stored
+        return runstate.load(conn, run_id)
+
+
+def _stored_config(run_id: str | None) -> runstate.RunConfig | None:
+    config, _status = _stored_run(run_id)
+    return config
 
 
 def _new_run_id(args: argparse.Namespace) -> str:
@@ -157,9 +161,17 @@ def _check_resume_durable(args: argparse.Namespace) -> bool:
     return is_durable
 
 
+def _refuse_finished_resume(run_id: str | None, status: str | None) -> None:
+    if status == "done":
+        raise SystemExit(
+            f"run {run_id} is finished and its proposals are already queued; start a new run"
+        )
+
+
 def cmd_run(args: argparse.Namespace) -> None:
     """One run with a line-by-line printout; leaves its proposals in the queue for review."""
-    stored = _stored_config(args.resume)
+    stored, status = _stored_run(args.resume)
+    _refuse_finished_resume(args.resume, status)
     fill_defaults(args, stored)
     ds = synth.generate(SPECS[args.business])
     cassette = args.cassette or default_cassette(
@@ -402,6 +414,13 @@ def cmd_memory(args: argparse.Namespace) -> None:
             print(f"cleared {removed} memory rows")
 
 
+def _dispatch(args: argparse.Namespace) -> None:
+    try:
+        args.func(args)
+    except (runstate.ResumeRefused, runstate.UnknownRun) as exc:
+        raise SystemExit(str(exc)) from None
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="recon", description=__doc__)
     sub = parser.add_subparsers(required=True)
@@ -544,7 +563,7 @@ def main(argv: list[str] | None = None) -> None:
     p.set_defaults(func=cmd_memory)
 
     args = parser.parse_args(argv)
-    args.func(args)
+    _dispatch(args)
 
 
 if __name__ == "__main__":

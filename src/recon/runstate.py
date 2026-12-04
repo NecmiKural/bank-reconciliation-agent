@@ -50,6 +50,10 @@ class ResumeRefused(ValueError):
     """A stored run cannot be resumed because the new run asks a different question."""
 
 
+class UnknownRun(LookupError):
+    """No run is stored under the id a resume named."""
+
+
 def digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
@@ -92,14 +96,14 @@ def start(conn: psycopg.Connection, run_id: str, config: RunConfig) -> None:
 
 def load(conn: psycopg.Connection, run_id: str) -> tuple[RunConfig, str]:
     if not _table_exists(conn):
-        raise LookupError(f"no stored run {run_id}")
+        raise UnknownRun(f"no stored run {run_id}")
     row = conn.execute(
         "SELECT business, fingerprint, model, prompt_sha, defences, arm, statement_size,"
         " line_limit, salt, mode, cassette, status FROM runstate.run WHERE run_id = %s",
         [run_id],
     ).fetchone()
     if row is None:
-        raise LookupError(f"no stored run {run_id}")
+        raise UnknownRun(f"no stored run {run_id}")
     *values, status = row
     return RunConfig(*values), status
 
@@ -195,18 +199,22 @@ def leaked(conn: psycopg.Connection, run_id: str) -> set[str]:
     return set(row[0]) if row else set()
 
 
-def finish(conn: psycopg.Connection, run_id: str, wall_ms: float) -> None:
-    """Mark the run done and add this segment's agent wall time.
+def finish(conn: psycopg.Connection, run_id: str, wall_ms: float) -> float:
+    """Mark the run done, add this segment's agent wall time and return the cumulative time.
+
+    A run that is already done adds nothing, so re-summarizing it reports the stored total.
 
     NOTE: a crashed segment never finishes, so a resumed run reports only the wall time of
     the segments that did finish. The upgrade path is recording a segment row per process
     start, so a crashed segment's partial time can be included too.
     """
-    conn.execute(
+    row = conn.execute(
         "UPDATE runstate.run SET status = 'done', finished_at = now(),"
-        " agent_wall_ms = agent_wall_ms + %s WHERE run_id = %s",
+        " agent_wall_ms = agent_wall_ms + CASE WHEN status = 'running' THEN %s ELSE 0 END"
+        " WHERE run_id = %s RETURNING agent_wall_ms",
         [wall_ms, run_id],
-    )
+    ).fetchone()
+    return float(row[0])
 
 
 def free_stamp(

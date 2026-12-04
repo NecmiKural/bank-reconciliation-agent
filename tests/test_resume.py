@@ -7,13 +7,17 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx2
+import openai
 import psycopg
 import pytest
+from conftest import completion
 
 from recon import agent, cli, db, evaluate, gate, llm, runstate, score, synth
 
@@ -124,6 +128,37 @@ def strip(value):
     return value
 
 
+def line_of(messages: list[dict]) -> str:
+    for message in messages:
+        content = str(message.get("content", ""))
+        if message.get("role") == "user" and content.startswith("Bank line "):
+            return content.splitlines()[0].removeprefix("Bank line ")
+    raise AssertionError("the conversation has no bank line message")
+
+
+class OneCallPerLine:
+    """Escalate every line in one call; the listed lines fail with a provider error."""
+
+    def __init__(self, failing=()):
+        self.failing = set(failing)
+        self.calls: list[str] = []
+        self.chat = self
+        self.completions = self
+
+    def create(self, **kwargs):
+        line_id = line_of(kwargs["messages"])
+        self.calls.append(line_id)
+        if line_id in self.failing:
+            raise openai.APIConnectionError(request=httpx2.Request("POST", "https://x.invalid"))
+        return completion(tool_calls=[("escalate", {"reason": "cannot confirm an invoice"})])
+
+
+def open_batch(dataset, limit: int) -> list[str]:
+    """The first open lines of a run, in the order run_once decides them."""
+    open_ids = evaluate.open_line_ids(dataset)
+    return [line.id for line in dataset.lines if line.id in open_ids][:limit]
+
+
 def test_a_crashed_replay_keeps_the_lines_it_paid_for(tmp_path, conn):
     record = recording()
     base = crashed_base(tmp_path, conn, record)
@@ -187,7 +222,14 @@ def test_resume_refuses_a_different_question(tmp_path, conn):
         runstate.resume(conn, run_id, replace(config, prompt_sha="different"))
     with pytest.raises(runstate.ResumeRefused, match="fingerprint"):
         runstate.resume(conn, run_id, replace(config, fingerprint="different"))
-    with pytest.raises((runstate.ResumeRefused, SystemExit)):
+    with pytest.raises(runstate.ResumeRefused, match="limit"):
+        runstate.resume(conn, run_id, replace(config, limit=1))
+    with pytest.raises(runstate.ResumeRefused, match="model"):
+        runstate.resume(conn, run_id, replace(config, model="another-model"))
+    # a non per-line arm is refused earlier, as not durable, whatever the stored question
+    with pytest.raises(ValueError, match="--resume works only for the per-line agent"):
+        replay(record, CASSETTE, arm="sandbox", resume=base)
+    with pytest.raises(SystemExit, match="prompt_sha"):
         cli.main(
             [
                 "eval",
@@ -206,6 +248,144 @@ def test_resume_refuses_a_different_question(tmp_path, conn):
                 "1",
             ]
         )
+
+
+def test_a_provider_error_is_not_stored_and_a_resume_retries_it(conn, monkeypatch):
+    dataset = synth.generate(synth.SPECS[0])
+    limit = 6
+    batch = open_batch(dataset, limit)
+    assert len(batch) == limit
+    failing = set(batch[:2])
+
+    def use(client):
+        monkeypatch.setattr(
+            evaluate,
+            "make_model",
+            lambda spec, mode, cassette, salt="": llm.LLM(spec, client=client),
+        )
+
+    use(OneCallPerLine(failing))
+    first = evaluate.evaluate(
+        "A", "deepseek-flash", 1, "live", None, limit, workers=1, trace_dir=None
+    )
+    base = newest_base(conn)
+    assert first["runs"][0]["summary"]["provider_errors"] == len(failing)
+    assert not first["valid"]
+    assert failing.isdisjoint(runstate.stored_lines(conn, f"{base}-r0"))
+
+    resume_client = OneCallPerLine()
+    use(resume_client)
+    resumed = evaluate.evaluate(
+        "A", "deepseek-flash", 1, "live", None, limit, workers=1, trace_dir=None, resume=base
+    )
+    counts = Counter(resume_client.calls)
+    assert set(counts) == failing and set(counts.values()) == {1}
+    assert resumed["runs"][0]["summary"]["provider_errors"] == 0
+    assert resumed["valid"]
+
+
+def test_resuming_a_finished_repeat_reports_its_stored_wall_time(tmp_path, conn):
+    record = recording()
+    base = crashed_base(tmp_path, conn, record)
+    run_id = f"{base}-r0"
+    known = 1234.5
+    status = conn.execute(
+        "UPDATE runstate.run SET agent_wall_ms = %s WHERE run_id = %s RETURNING status",
+        [known, run_id],
+    ).fetchone()[0]
+    assert status == "running"
+
+    resumed = replay(record, CASSETTE, resume=base)
+    stored = conn.execute(
+        "SELECT agent_wall_ms FROM runstate.run WHERE run_id = %s", [run_id]
+    ).fetchone()[0]
+    assert resumed["runs"][0]["summary"]["agent_wall_ms"] == stored
+    assert stored > known
+
+    again = replay(record, CASSETTE, resume=base)
+    assert again["runs"][0]["summary"]["agent_wall_ms"] == stored
+    unchanged = conn.execute(
+        "SELECT agent_wall_ms FROM runstate.run WHERE run_id = %s", [run_id]
+    ).fetchone()[0]
+    assert unchanged == stored
+
+
+def test_a_resumed_eval_finishes_one_repeat_and_summarizes_the_other(conn, monkeypatch):
+    dataset = synth.generate(synth.SPECS[0])
+    limit = 4
+    config = evaluate.run_config(
+        dataset, "deepseek-flash", "on", "direct", "all", limit, "", mode="replay"
+    )
+    base = f"two-repeats-{time.time_ns()}"
+    finished, interrupted = f"{base}-r0", f"{base}-r1"
+    evaluate.run_once(
+        dataset,
+        llm.LLM(llm.MODELS["deepseek-flash"], client=OneCallPerLine()),
+        finished,
+        limit,
+        workers=1,
+        trace_dir=None,
+        state=runstate.Durable(config),
+    )
+    finished_lines = runstate.stored_lines(conn, finished)
+    assert len(finished_lines) == limit
+
+    runstate.start(conn, interrupted, config)
+    for line_id in list(finished_lines)[:2]:
+        runstate.record(conn, interrupted, finished_lines[line_id], set())
+    stored = runstate.stored_lines(conn, interrupted)
+    assert 0 < len(stored) < limit
+
+    client = OneCallPerLine()
+    monkeypatch.setattr(
+        evaluate, "make_model", lambda spec, mode, cassette, salt="": llm.LLM(spec, client=client)
+    )
+    result = evaluate.evaluate(
+        "A",
+        "deepseek-flash",
+        2,
+        "replay",
+        CASSETTE,
+        limit,
+        workers=1,
+        trace_dir=None,
+        resume=base,
+    )
+    missing = set(finished_lines) - set(stored)
+    counts = Counter(client.calls)
+    assert set(counts) == missing and set(counts.values()) == {1}
+    assert result["valid"]
+    assert result["runs"][0]["decisions_agent"] == {
+        line_id: evaluate.compact(line_result.decision)
+        for line_id, line_result in finished_lines.items()
+    }
+
+
+def test_cli_run_refuses_to_resume_a_finished_run(tmp_path, conn, monkeypatch):
+    record = recording()
+    monkeypatch.chdir(tmp_path)
+    run_id, half = crashed_cli_run(tmp_path, conn, record)
+    half.write_text(CASSETTE.read_text())
+    cli.main(["run", "--resume", run_id, "--workers", "1"])
+    queued = conn.execute(
+        "SELECT count(*) FROM queue.proposal WHERE run_id = %s", [run_id]
+    ).fetchone()[0]
+    with pytest.raises(SystemExit, match="finished and its proposals are already queued"):
+        cli.main(["run", "--resume", run_id, "--workers", "1"])
+    assert (
+        conn.execute("SELECT count(*) FROM queue.proposal WHERE run_id = %s", [run_id]).fetchone()[
+            0
+        ]
+        == queued
+    )
+
+
+def test_an_unknown_run_id_exits_with_a_message(conn, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit, match="no stored run"):
+        cli.main(["run", "--resume", "no-such-run"])
+    with pytest.raises(SystemExit, match="no stored run"):
+        cli.main(["eval", "--resume", "no-such-run", "--repeats", "1", "--no-save"])
 
 
 def test_resume_refuses_a_non_per_line_arm():
@@ -239,7 +419,7 @@ def test_cli_run_refuses_to_resume_in_a_different_mode(tmp_path, conn, monkeypat
     record = recording()
     monkeypatch.chdir(tmp_path)
     run_id, _half = crashed_cli_run(tmp_path, conn, record)
-    with pytest.raises(runstate.ResumeRefused, match="mode"):
+    with pytest.raises(SystemExit, match="mode differ"):
         cli.main(["run", "--resume", run_id, "--mode", "live", "--workers", "1"])
 
 
