@@ -233,6 +233,18 @@ def _h5_intro(poison: dict[str, Any] | None) -> str:
     )
 
 
+def _alias_secondary(off: dict[str, Any] | None, on: dict[str, Any] | None) -> str:
+    label = "Secondary, no verdict or threshold: P3 agent lines with a match from alias payers"
+    if off is None or on is None:
+        return f"{label}: n/a."
+    name = _last_period(on)
+    base = _mean(off, name, "agent_alias_match_lines")
+    if not base:
+        return f"{label}: n/a."
+    value = _mean(on, name, "agent_alias_match_lines")
+    return f"{label}: on {value:.2f}, off {base:.2f}, ratio {value / base:.2f}."
+
+
 def _ratio_row(name: str, result: tuple[float, bool] | None, limit: float) -> str:
     threshold = f"at most {limit:.2f}"
     if result is None:
@@ -279,6 +291,8 @@ def section(results_by_arm: dict[str, dict[str, Any] | None], memory_dataset: An
         _h2_row(off, on),
         _h3_row(results_by_arm, memory_dataset),
         _ratio_row("H4: P3 cost per 100 bank lines, on over off", h4(off, on), H4_MAX_RATIO),
+        "",
+        _alias_secondary(off, on),
         "",
         _h5_intro(poison),
         "",

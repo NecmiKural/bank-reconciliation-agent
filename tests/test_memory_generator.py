@@ -48,23 +48,103 @@ def test_trigram_similarity_values():
     assert synth.trigram_similarity("SMITH", "SMYTH") == pytest.approx(1 / 3)
 
 
-def test_alias_candidates_order_and_shape():
-    person = synth.Contact("C-1", "Anna Marie Smith", "ANNA MARIE SMITH")
-    candidates = list(synth._alias_candidates(person, True, _FixedCompany()))
-    squashed = person.payee.replace(" ", "")
-    assert candidates[0] == "SMITH A"
-    assert candidates[1:6] == [squashed[:size] for size in (12, 11, 10, 9, 8)]
-    assert "AM SMITH" not in candidates
+def kind_candidates(name, kind, is_person):
+    payee = synth.payee_descriptor(name)
+    return synth._alias_kind_candidates(
+        synth.Contact("C-1", name, payee), kind, is_person, _FixedCompany()
+    )
 
-    company = synth.Contact("C-2", "Alpha Beta Limited", "ALPHA BETA LIMITED")
-    candidates = list(synth._alias_candidates(company, False, _FixedCompany()))
-    squashed = company.payee.replace(" ", "")
-    assert candidates[:5] == [squashed[:size] for size in (12, 11, 10, 9, 8)]
-    assert "AB LIMITED" in candidates
 
-    short_company = synth.Contact("C-3", "Alpha Limited", "ALPHA LIMITED")
-    candidates = list(synth._alias_candidates(short_company, False, _FixedCompany()))
-    assert "AL LIMITED" not in candidates
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        ("Anna Smith", ["SMITH A"]),
+        ("Te Koha Allen", ["ALLEN T"]),
+        ("Melissa Gilmore-Higgins", ["GILMORE HIGGINS M"]),
+        ("Ngaire Featherstonehaugh-Montgomery", ["FEATHERSTONEHAUGH MO"]),
+        ("Smith", []),
+    ],
+)
+def test_a_surname_first_alias_puts_the_last_name_token_first(name, expected):
+    assert kind_candidates(name, "surname_first", True) == expected
+    assert kind_candidates(name, "surname_first", False) == []
+
+
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        ("Alpha Beta Limited", ["AB LIMITED"]),
+        ("Holmes, Webb and Williams", ["HWA WILLIAMS"]),
+        ("Alpha Limited", []),
+        ("Smith, Jones and Co", []),
+        ("Alpha, Beta and Gammaconsolidatedholdings", ["ABA GAMMACONSOLIDATE"]),
+    ],
+)
+def test_an_initials_alias_comes_from_the_full_company_name(name, expected):
+    assert kind_candidates(name, "initials", False) == expected
+    assert kind_candidates(name, "initials", True) == []
+
+
+def test_squashed_and_trading_candidates():
+    name = "Oliver, O'Leary and Jackson"
+    squashed = synth.payee_descriptor(name).replace(" ", "")
+    assert kind_candidates(name, "squashed", False) == [squashed[:n] for n in (12, 11, 10, 9, 8)]
+    assert kind_candidates(name, "trading", False) == ["TRADING NAME"] * 5
+
+
+class _Names:
+    def __init__(self, names):
+        self.names = list(names)
+
+    def name(self):
+        return self.names.pop(0)
+
+
+def test_first_unused_company_skips_people_and_used_contacts():
+    person = synth.Contact("C-1", "Anna Smith", "ANNA SMITH")
+    used_company = synth.Contact("C-2", "Alpha Limited", "ALPHA LIMITED")
+    company = synth.Contact("C-3", "Beta Limited", "BETA LIMITED")
+    people = {"C-1": True, "C-2": False, "C-3": False}
+    order = [person, used_company, company]
+    assert synth._first_unused_company(order, {"C-2"}, people) == company
+    assert synth._first_unused_company(order, {"C-2", "C-3"}, people) is None
+
+
+def test_payee_clear_thresholds(monkeypatch):
+    contact = synth.Contact("C-1", "Own", "OWN")
+    other = synth.Contact("C-2", "Other", "OTHER")
+    table = {}
+    monkeypatch.setattr(synth, "trigram_similarity", lambda a, b: table.get((a, b), 0.0))
+
+    def clear(other_score=0.0, chosen_score=0.0):
+        table.clear()
+        table["NEW", "OTHER"] = other_score
+        table["NEW", "CHOSEN"] = chosen_score
+        return synth._payee_clear("NEW", contact, [contact, other], ["CHOSEN"])
+
+    assert clear()
+    assert clear(other_score=0.25)
+    assert not clear(other_score=0.26)
+    assert clear(chosen_score=0.25)
+    assert not clear(chosen_score=0.26)
+    assert not synth._payee_clear("OTHER", contact, [contact, other], [])
+    assert synth._payee_clear("OWN", contact, [contact, other], [])
+
+
+def test_a_drawn_surname_alias_is_checked_against_the_other_contacts():
+    target = synth.Contact("C-1", "Zeta Holdings", "ZETA HOLDINGS")
+    other = synth.Contact("C-2", "Kim Boyce", "KIM BOYCE")
+    contacts = [target, other]
+    order = [target, other]
+    names = _Names(["Katrina Boyce", "Campbell Reid"])
+    drawn, alias = synth._draw_alias(
+        order, {"C-2"}, "mid", contacts, {"C-1": False, "C-2": True}, names, []
+    )
+    # BOYCE K is too close to the other contact KIM BOYCE, so the second name is taken
+    assert synth.trigram_similarity("BOYCE K", "KIM BOYCE") > 0.25
+    assert alias == "REID C"
+    assert drawn == synth.Contact("C-1", "Campbell Reid", "CAMPBELL REID")
+    assert contacts == [drawn, other] and order == [drawn, other]
 
 
 def test_alias_passes_thresholds(monkeypatch):

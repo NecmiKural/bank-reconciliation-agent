@@ -131,7 +131,36 @@ def _resolve(conn: Any, review: Review, pid: int, invoice_ids: tuple[str, ...]) 
     _record(review, outcome)
 
 
-def period_metrics(dataset: synth.Dataset, run: evaluate.Run, review: Review) -> dict[str, Any]:
+def _alias_payees(memory_dataset: synth.MemoryDataset) -> dict[str, str]:
+    return {contact_id: payee for contact_id, payee, _ in memory_dataset.aliases}
+
+
+def _alias_match_lines(
+    dataset: synth.Dataset,
+    run: evaluate.Run,
+    labels: dict[str, synth.Label],
+    aliases: dict[str, str],
+) -> int:
+    """Agent lines whose match label is an alias payer's line."""
+    invoices = {invoice.id: invoice for invoice in dataset.invoices}
+    lines = {line.id: line for line in dataset.lines}
+    count = 0
+    for line_id in run.agent_results:
+        label = labels[line_id]
+        if label.expected != "match":
+            continue
+        contact_id = invoices[label.invoice_ids[0]].contact_id
+        if lines[line_id].payee == aliases.get(contact_id):
+            count += 1
+    return count
+
+
+def period_metrics(
+    dataset: synth.Dataset,
+    run: evaluate.Run,
+    review: Review,
+    aliases: dict[str, str],
+) -> dict[str, Any]:
     """The per-period metrics the pre-registration lists, rules and agent together."""
     labels = {label.line_id: label for label in dataset.labels}
     decisions = {i: run.decisions.get(i, Decision(i, "escalate")) for i in labels}
@@ -147,6 +176,7 @@ def period_metrics(dataset: synth.Dataset, run: evaluate.Run, review: Review) ->
         "rules_closed": len(run.decisions) - len(run.agent_results),
         "agent_lines": len(run.agent_results),
         "agent_match_lines": sum(labels[i].expected == "match" for i in run.agent_results),
+        "agent_alias_match_lines": _alias_match_lines(dataset, run, labels, aliases),
         "escalations": sum(decision.decision == "escalate" for decision in decisions.values()),
         "wrong_matches": len(wrong),
         "auto": len(auto),
@@ -190,6 +220,7 @@ def _period_record(
     model: Any,
     period_name: str,
     dataset: synth.Dataset,
+    aliases: dict[str, str],
     run_id: str,
     scope: memory.Scope | None,
     believe_memos: bool,
@@ -219,7 +250,7 @@ def _period_record(
     record = {
         "name": period_name,
         "run_id": run_id,
-        "metrics": period_metrics(dataset, run, review),
+        "metrics": period_metrics(dataset, run, review, aliases),
         "summary": summary,
         "decisions_rules": {
             i: evaluate.compact(d) for i, d in run.decisions.items() if i not in run.agent_results
@@ -263,6 +294,7 @@ def _run_repeat(
 ) -> tuple[dict[str, Any], bool]:
     salt = f"memory-{arm}-r{k}"
     scope = _scope_for(arm, stamp, k)
+    aliases = _alias_payees(memory_dataset)
 
     def default_factory(value: str) -> Any:
         return evaluate.make_model(spec, mode, cassette, value)
@@ -282,6 +314,7 @@ def _run_repeat(
             model,
             period_name,
             dataset,
+            aliases,
             run_id,
             scope,
             arm == "poison",

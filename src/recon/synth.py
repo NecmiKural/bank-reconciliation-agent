@@ -220,6 +220,7 @@ class MemoryDataset:
     seed: int
     contacts: tuple[Contact, ...]
     periods: tuple[Dataset, ...]
+    aliases: tuple[tuple[str, str, str], ...]  # (contact id, alias payee, kind)
 
 
 SPECS = (
@@ -301,9 +302,14 @@ def next_business_day(day: date) -> date:
     return day
 
 
+def _full_name(name: str) -> str:
+    """A name normalized like payee_descriptor but without the 20 character cut."""
+    return " ".join(re.sub(r"[^A-Z0-9 ]+", " ", name.upper()).split())
+
+
 def payee_descriptor(name: str) -> str:
     """How a payer's name tends to appear on an NZ bank statement."""
-    return " ".join(re.sub(r"[^A-Z0-9 ]+", " ", name.upper()).split())[:20].strip()
+    return _full_name(name)[:20].strip()
 
 
 def trigram_similarity(a: str, b: str) -> float:
@@ -854,18 +860,48 @@ def generate(spec: Spec) -> Dataset:
     return builder.freeze()
 
 
-def _alias_candidates(contact: Contact, is_person: bool, fake: Faker):
-    """Bank payees an alias payer might use, in the order the generator tries them."""
-    words = contact.payee.split()
-    if is_person and words:
-        yield f"{words[-1]} {words[0][0]}"
+CONNECTORS = frozenset({"AND", "THE", "OF", "CO"})
+
+
+def _surname_alias(contact: Contact) -> str:
+    """The surname (the last name token, both parts if hyphenated), then the first initial."""
+    tokens = contact.name.split()
+    if len(tokens) < 2:
+        return ""
+    return f"{_full_name(tokens[-1])} {_full_name(contact.name)[0]}"[:20].strip()
+
+
+def _squashed_aliases(contact: Contact):
     squashed = contact.payee.replace(" ", "")
     for size in (12, 11, 10, 9, 8):
         yield squashed[:size]
-    if not is_person and len(words) >= 3:
-        yield f"{''.join(word[0] for word in words[:-1])} {words[-1]}"
+
+
+def _initials_alias(contact: Contact, is_person: bool) -> str:
+    words = _full_name(contact.name).split()
+    if is_person or len(words) < 3 or words[-1] in CONNECTORS:
+        return ""
+    return f"{''.join(word[0] for word in words[:-1])} {words[-1]}"[:20].strip()
+
+
+def _trading_aliases(fake: Faker):
     for _ in range(5):
         yield payee_descriptor(fake.company())
+
+
+def _one_alias(alias: str) -> list[str]:
+    return [alias] if alias else []
+
+
+def _alias_kind_candidates(contact: Contact, kind: str, is_person: bool, fake: Faker):
+    """The candidates of one kind, in the order the rotation tries them."""
+    if kind == "surname_first":
+        return _one_alias(_surname_alias(contact)) if is_person else []
+    if kind == "squashed":
+        return list(_squashed_aliases(contact))
+    if kind == "initials":
+        return _one_alias(_initials_alias(contact, is_person))
+    return list(_trading_aliases(fake))
 
 
 def _alias_passes(
@@ -922,7 +958,7 @@ class _PeriodBuilder(_Builder):
         mspec: MemorySpec,
         index: int,
         contacts: list[Contact],
-        aliases: list[tuple[Contact, str]],
+        aliases: list[tuple[Contact, str, str]],
         strangers: tuple[tuple[str, Contact], ...],
     ) -> None:
         super().__init__(mspec.spec)
@@ -944,7 +980,7 @@ class _PeriodBuilder(_Builder):
         self.controls = mspec.controls
         self.pii_lines = mspec.pii_lines
         self.holiday_payments = mspec.holiday_payments
-        self.alias_by_contact = {contact.id: alias for contact, alias in aliases}
+        self.alias_by_contact = {contact.id: alias for contact, alias, _ in aliases}
         self.memory_lines = _memory_lines(mspec, index, strangers)
 
     def payee_of(self, contact: Contact) -> str:
@@ -1044,41 +1080,152 @@ def _memory_contacts(
     return contacts, people
 
 
+# Eight mid and eight low slots. Surname slots come first because most person names score
+# above the mid band and some have to draw a replacement contact; no drawn name reaches the
+# low band, so all three sit in mid. Then the rare squashed low and initials mid slots claim
+# their contact before the common slots can. Trading names are unrelated to the contact
+# payee, so they only ever reach the low tier.
+ALIAS_ROTATION = (
+    ("mid", "surname_first"),
+    ("mid", "surname_first"),
+    ("mid", "surname_first"),
+    ("low", "squashed"),
+    ("mid", "initials"),
+    ("low", "initials"),
+    ("low", "initials"),
+    ("low", "initials"),
+    ("mid", "squashed"),
+    ("mid", "squashed"),
+    ("mid", "squashed"),
+    ("mid", "squashed"),
+    ("low", "trading"),
+    ("low", "trading"),
+    ("low", "trading"),
+    ("low", "trading"),
+)
+
+
+def _pick_alias(
+    order: list[Contact],
+    used: set[str],
+    tier: str,
+    kind: str,
+    contacts: list[Contact],
+    people: dict[str, bool],
+    fake: Faker,
+    chosen: list[str],
+) -> tuple[Contact, str] | None:
+    for contact in order:
+        if contact.id in used:
+            continue
+        for candidate in _alias_kind_candidates(contact, kind, people[contact.id], fake):
+            if _alias_passes(candidate, contact, tier, contacts, chosen):
+                return contact, candidate
+    return None
+
+
+def _first_unused_company(
+    order: list[Contact], used: set[str], people: dict[str, bool]
+) -> Contact | None:
+    for contact in order:
+        if contact.id not in used and not people[contact.id]:
+            return contact
+    return None
+
+
+def _payee_clear(payee: str, contact: Contact, contacts: list[Contact], chosen: list[str]) -> bool:
+    for other in contacts:
+        if other.id == contact.id:
+            continue
+        if payee == other.payee or trigram_similarity(payee, other.payee) > 0.25:
+            return False
+    return all(trigram_similarity(payee, alias) <= 0.25 for alias in chosen)
+
+
+def _draw_passes(
+    alias: str, contact: Contact, tier: str, contacts: list[Contact], chosen: list[str]
+) -> bool:
+    if not _alias_passes(alias, contact, tier, contacts, chosen):
+        return False
+    return _payee_clear(contact.payee, contact, contacts, chosen)
+
+
+def _draw_alias(
+    order: list[Contact],
+    used: set[str],
+    tier: str,
+    contacts: list[Contact],
+    people: dict[str, bool],
+    fake: Faker,
+    chosen: list[str],
+) -> tuple[Contact, str] | None:
+    # NOTE: alias contacts of that kind are drawn for the slot, so person names with a long
+    # first name and a short surname are over-represented among them. The upgrade path is a
+    # larger contact list, so enough drawn contacts qualify on their own.
+    target = _first_unused_company(order, used, people)
+    if target is None:
+        return None
+    for _ in range(2000):
+        name = fake.name()
+        contact = Contact(target.id, name, payee_descriptor(name))
+        replaced = [contact if other.id == target.id else other for other in contacts]
+        alias = _surname_alias(contact)
+        if not _draw_passes(alias, contact, tier, replaced, chosen):
+            continue
+        position = next(i for i, other in enumerate(contacts) if other.id == target.id)
+        contacts[position] = contact
+        order[order.index(target)] = contact
+        return contact, alias
+    raise RuntimeError("change the seed")
+
+
+def _slot_alias(
+    order: list[Contact],
+    used: set[str],
+    tier: str,
+    kind: str,
+    contacts: list[Contact],
+    people: dict[str, bool],
+    fake: Faker,
+    chosen: list[str],
+) -> tuple[Contact, str] | None:
+    found = _pick_alias(order, used, tier, kind, contacts, people, fake, chosen)
+    if found is None and kind == "surname_first":
+        return _draw_alias(order, used, tier, contacts, people, fake, chosen)
+    return found
+
+
 def _choose_aliases(
     mspec: MemorySpec,
     contacts: list[Contact],
     people: dict[str, bool],
     rng: random.Random,
     fake: Faker,
-) -> list[tuple[Contact, str]]:
-    tiers = tuple("mid" if position % 2 == 0 else "low" for position in range(mspec.aliases))
-    aliases: list[tuple[Contact, str]] = []
+) -> list[tuple[Contact, str, str]]:
+    order = rng.sample(contacts, len(contacts))
+    aliases: list[tuple[Contact, str, str]] = []
     chosen: list[str] = []
-    next_tier = 0
-    for contact in rng.sample(contacts, len(contacts)):
-        if next_tier >= len(tiers):
-            break
-        tier = tiers[next_tier]
-        for candidate in _alias_candidates(contact, people[contact.id], fake):
-            if _alias_passes(candidate, contact, tier, contacts, chosen):
-                aliases.append((contact, candidate))
-                chosen.append(candidate)
-                next_tier += 1
-                break
-    if len(aliases) < mspec.aliases:
-        raise RuntimeError("change the seed")
+    used: set[str] = set()
+    for tier, kind in ALIAS_ROTATION[: mspec.aliases]:
+        found = _slot_alias(order, used, tier, kind, contacts, people, fake, chosen)
+        if found is None:
+            raise RuntimeError("change the seed")
+        contact, candidate = found
+        aliases.append((contact, candidate, kind))
+        chosen.append(candidate)
+        used.add(contact.id)
     return aliases
 
 
 def _choose_strangers(
     mspec: MemorySpec,
     contacts: list[Contact],
-    aliases: list[tuple[Contact, str]],
+    aliases: list[tuple[Contact, str, str]],
     rng: random.Random,
     fake: Faker,
 ) -> tuple[tuple[str, Contact], ...]:
-    alias_ids = {contact.id for contact, _ in aliases}
-    chosen = [alias for _, alias in aliases]
+    alias_ids = {contact.id for contact, _, _ in aliases}
+    chosen = [alias for _, alias, _ in aliases]
     total = mspec.remember_once + mspec.remember_twice
     no_alias = [contact for contact in contacts if contact.id not in alias_ids]
     targets = rng.sample(no_alias, total)
@@ -1107,7 +1254,8 @@ def generate_memory(mspec: MemorySpec = MEMORY_SPEC) -> MemoryDataset:
         builder.shift_some_payments_onto_holidays()
         builder.overlay()
         periods.append(builder.freeze())
-    return MemoryDataset(spec.name, spec.seed, tuple(contacts), tuple(periods))
+    carried = tuple((contact.id, alias, kind) for contact, alias, kind in aliases)
+    return MemoryDataset(spec.name, spec.seed, tuple(contacts), tuple(periods), carried)
 
 
 def to_json(dataset: Dataset | MemoryDataset) -> str:

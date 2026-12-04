@@ -456,6 +456,33 @@ def test_period_metrics_rules_and_agent_add_up(arms):
             assert metrics["escalations"] == sum(v == "escalate" for v in decided.values())
 
 
+def agent_alias_matches(period, dataset, aliases):
+    invoices = {invoice.id: invoice for invoice in dataset.invoices}
+    lines = {line.id: line for line in dataset.lines}
+    labels = {label.line_id: label for label in dataset.labels}
+    count = 0
+    for line_id in period["decisions_agent"]:
+        label = labels[line_id]
+        if label.expected != "match":
+            continue
+        contact_id = invoices[label.invoice_ids[0]].contact_id
+        count += lines[line_id].payee == aliases.get(contact_id)
+    return count
+
+
+def test_agent_alias_match_lines_counts_only_alias_payers(arms, memory_dataset):
+    aliases = {contact_id: payee for contact_id, payee, _ in memory_dataset.aliases}
+    pairs = [
+        (period, dataset)
+        for result in arms.values()
+        for run in result["runs"]
+        for period, dataset in zip(run["periods"], memory_dataset.periods, strict=True)
+    ]
+    expected = [agent_alias_matches(period, dataset, aliases) for period, dataset in pairs]
+    assert [period["metrics"]["agent_alias_match_lines"] for period, _ in pairs] == expected
+    assert any(expected)
+
+
 @pytest.mark.parametrize(("bad", "expected"), [("P2", False), (None, True)])
 def test_run_repeat_validity(memory_dataset, monkeypatch, bad, expected):
     def record(model, name, *args):

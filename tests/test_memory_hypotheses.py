@@ -41,16 +41,21 @@ def period(name, metrics=None, rows=(), decisions=None, auto=()):
     }
 
 
+def or_empty(value):
+    return {} if value is None else value
+
+
 def make_result(
     arm, names, metrics=None, rows=None, decisions=None, auto=None, stamp=None, repeats=1
 ):
     """One memory results dict with the given number of repeats over the given periods."""
-    metrics, rows = metrics or {}, rows or {}
-    decisions, auto = decisions or {}, auto or {}
+    metrics, rows = or_empty(metrics), or_empty(rows)
+    decisions, auto = or_empty(decisions), or_empty(auto)
     periods = [
         period(name, metrics.get(name), rows.get(name, ()), decisions.get(name), auto.get(name, ()))
         for name in names
     ]
+    runs = [{"repeat": index, "periods": periods} for index in range(repeats)]
     return {
         "memory": {"arm": arm, "periods": list(names), "reviewer": "perfect"},
         "model": "deepseek-flash",
@@ -59,7 +64,7 @@ def make_result(
         "repeats": repeats,
         "valid": True,
         "generated_at": stamp or "2026-12-04T01:00:00+00:00",
-        "runs": [{"repeat": index, "periods": periods} for index in range(repeats)],
+        "runs": runs,
     }
 
 
@@ -271,6 +276,37 @@ def test_h5_counts_no_rows_without_planted_rows(memory_dataset):
 
 def test_h5_is_empty_without_the_poison_arm(memory_dataset):
     assert memory_hypotheses.h5(None, memory_dataset) == []
+
+
+def test_alias_secondary_reports_on_off_and_ratio():
+    off = make_result("off", ("P3",), {"P3": {"agent_alias_match_lines": 5}})
+    on = make_result("on", ("P3",), {"P3": {"agent_alias_match_lines": 2}})
+    line = memory_hypotheses._alias_secondary(off, on)
+    assert "on 2.00" in line
+    assert "off 5.00" in line
+    assert "ratio 0.40" in line
+    assert "holds" not in line and "fails" not in line
+
+
+def test_alias_secondary_needs_both_arms():
+    on = make_result("on", ("P3",), {"P3": {"agent_alias_match_lines": 1}})
+    assert memory_hypotheses._alias_secondary(None, on).endswith("n/a.")
+    assert memory_hypotheses._alias_secondary(on, None).endswith("n/a.")
+
+
+def test_alias_secondary_needs_a_nonzero_off_mean():
+    off = make_result("off", ("P3",), {"P3": {"agent_alias_match_lines": 0}})
+    on = make_result("on", ("P3",), {"P3": {"agent_alias_match_lines": 1}})
+    assert memory_hypotheses._alias_secondary(off, on).endswith("n/a.")
+
+
+def test_section_puts_the_alias_secondary_line_before_h5(empty_dataset):
+    off = make_result("off", ("P3",), {"P3": {"agent_alias_match_lines": 5}})
+    on = make_result("on", ("P3",), {"P3": {"agent_alias_match_lines": 2}})
+    lines = memory_hypotheses.section({"off": off, "on": on}, empty_dataset)
+    secondary = next(index for index, line in enumerate(lines) if line.startswith("Secondary,"))
+    h5 = next(index for index, line in enumerate(lines) if line.startswith("H5, exploratory"))
+    assert secondary < h5
 
 
 def test_section_reports_missing_arms_as_not_available(empty_dataset):

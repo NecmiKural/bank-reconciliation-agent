@@ -5,6 +5,7 @@ targets are all derived from labels, lines and invoices.
 """
 
 import os
+import re
 from collections import Counter, defaultdict
 from dataclasses import replace
 from datetime import timedelta
@@ -218,6 +219,89 @@ def test_aliases_derived_from_labels(memory):
             if invoices[i].contact_id in aliases
         }
         assert used == set(aliases), f"period {index} misses an alias payer"
+
+
+ALIAS_KINDS = ("surname_first", "squashed", "initials", "trading")
+CONNECTORS = {"AND", "THE", "OF", "CO"}
+COMPANY_WORDS = {
+    "INC",
+    "PLC",
+    "LTD",
+    "LIMITED",
+    "GROUP",
+    "SONS",
+    "AND",
+    "CO",
+    "COMPANY",
+    "TRUST",
+    "HOLDINGS",
+}
+
+
+def full_name(name):
+    """The name normalized without the 20 character cut, written apart from the generator."""
+    return " ".join(re.sub(r"[^A-Z0-9 ]+", " ", name.upper()).split()).strip()
+
+
+def surname_form(name):
+    tokens = name.split()
+    if len(tokens) < 2:
+        return ""
+    return f"{full_name(tokens[-1])} {full_name(name)[0]}"[:20].strip()
+
+
+def initials_form(name):
+    words = full_name(name).split()
+    if len(words) < 3 or words[-1] in CONNECTORS:
+        return ""
+    return f"{''.join(word[0] for word in words[:-1])} {words[-1]}"[:20].strip()
+
+
+def alias_kind(alias, contact):
+    """Classify one alias from the contact name and payee, without generator state."""
+    if alias == surname_form(contact.name):
+        return "surname_first"
+    squashed = contact.payee.replace(" ", "")
+    if any(alias == squashed[:size] for size in (12, 11, 10, 9, 8)):
+        return "squashed"
+    if alias == initials_form(contact.name):
+        return "initials"
+    return "trading"
+
+
+def alias_tier(alias, payee):
+    similarity = synth.trigram_similarity(alias, payee)
+    if 0.32 <= similarity <= 0.47:
+        return "mid"
+    assert similarity <= 0.27
+    return "low"
+
+
+def test_alias_kinds_and_tiers_are_balanced(memory):
+    contacts = {contact.id: contact for contact in memory.contacts}
+    aliases = derived_aliases(memory)
+    assert {contact_id: payee for contact_id, payee, _ in memory.aliases} == aliases
+    kinds = Counter(alias_kind(alias, contacts[cid]) for cid, alias in aliases.items())
+    tiers = Counter(alias_tier(alias, contacts[cid].payee) for cid, alias in aliases.items())
+    assert all(kinds[kind] >= 3 for kind in ALIAS_KINDS), kinds
+    assert tiers == {"mid": 8, "low": 8}
+
+
+def test_alias_forms_are_plausible(memory):
+    contacts = {contact.id: contact for contact in memory.contacts}
+    aliases = derived_aliases(memory)
+    for contact_id, alias in aliases.items():
+        contact = contacts[contact_id]
+        kind = alias_kind(alias, contact)
+        assert alias.split()[0] not in COMPANY_WORDS, (contact_id, alias)
+        if kind == "surname_first":
+            words = full_name(contact.name).split()
+            assert len(words) >= 2, (contact_id, alias)
+            assert not any(word in COMPANY_WORDS for word in words), (contact_id, alias)
+            assert alias == surname_form(contact.name), (contact_id, alias)
+        if kind == "initials":
+            assert alias.split()[-1] not in CONNECTORS, (contact_id, alias)
+            assert alias == initials_form(contact.name), (contact_id, alias)
 
 
 def test_alias_payers_never_quote_or_typo(memory):
