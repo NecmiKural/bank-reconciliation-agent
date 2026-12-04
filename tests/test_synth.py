@@ -13,7 +13,7 @@ from recon import synth
 
 # Fingerprint of each generated dataset. Changing the generator, the seeds or a locked
 # dependency (Faker, holidays) changes the ground truth; update these only on purpose.
-GOLDEN = {"A": "760f90286386eb72", "B": "04667ae5a0e886e5", "C": "9af1174f0f2098dd"}
+GOLDEN = {"A": "760f90286386eb72", "B": "04667ae5a0e886e5", "C": "6718c8f5a23554d2"}
 
 
 @pytest.fixture(scope="module")

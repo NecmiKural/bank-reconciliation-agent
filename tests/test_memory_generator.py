@@ -2,6 +2,7 @@
 
 import json
 import random
+from collections import Counter
 from dataclasses import replace
 
 import pytest
@@ -50,21 +51,70 @@ def test_trigram_similarity_values():
 
 def test_alias_candidates_order_and_shape():
     person = synth.Contact("C-1", "Anna Marie Smith", "ANNA MARIE SMITH")
-    candidates = list(synth._alias_candidates(person, True, _FixedCompany()))
-    squashed = person.payee.replace(" ", "")
-    assert candidates[0] == "SMITH A"
-    assert candidates[1:6] == [squashed[:size] for size in (12, 11, 10, 9, 8)]
-    assert "AM SMITH" not in candidates
+    assert list(synth._alias_candidates("surname", person, True, _FixedCompany())) == [
+        "SMITH A",
+        "SMITH A M",
+        "SMITH ANNA",
+        "SMITH AN",
+    ]
+    # SMITH is five letters, so there is no five-letter cut of the surname.
+    # One given name has no separate initials form.
+    two_words = synth.Contact("C-4", "Anna Smith", "ANNA SMITH")
+    assert list(synth._alias_candidates("surname", two_words, True, _FixedCompany())) == [
+        "SMITH A",
+        "SMITH ANNA",
+        "SMITH AN",
+    ]
 
     company = synth.Contact("C-2", "Alpha Beta Limited", "ALPHA BETA LIMITED")
-    candidates = list(synth._alias_candidates(company, False, _FixedCompany()))
+    assert list(synth._alias_candidates("surname", company, False, _FixedCompany())) == []
+    assert list(synth._alias_candidates("initials", company, False, _FixedCompany())) == [
+        "AB LIMITED"
+    ]
     squashed = company.payee.replace(" ", "")
-    assert candidates[:5] == [squashed[:size] for size in (12, 11, 10, 9, 8)]
-    assert "AB LIMITED" in candidates
+    assert list(synth._alias_candidates("truncated", company, False, _FixedCompany())) == [
+        squashed[:size] for size in (12, 11, 10, 9, 8)
+    ]
 
+    assert list(synth._alias_candidates("initials", person, True, _FixedCompany())) == []
     short_company = synth.Contact("C-3", "Alpha Limited", "ALPHA LIMITED")
-    candidates = list(synth._alias_candidates(short_company, False, _FixedCompany()))
-    assert "AL LIMITED" not in candidates
+    assert list(synth._alias_candidates("initials", short_company, False, _FixedCompany())) == []
+
+    names = ["ONE LTD", "TWO LTD", "THREE LTD", "FOUR LTD", "FIVE LTD"]
+    assert list(synth._alias_candidates("trading", person, True, _OrderedCompany(names))) == [
+        synth.payee_descriptor(name) for name in names
+    ]
+
+
+def test_surname_keeps_a_letter_of_the_first_name():
+    contact = synth.Contact("C-1", "Anna Marie Smithson", "ANNA MARIE SMITHSON")
+    candidates = list(synth._alias_candidates("surname", contact, True, _FixedCompany()))
+    assert "SMITHSON A" in candidates
+    assert "SMITHSON" not in candidates
+    for candidate in candidates:
+        assert candidate != contact.payee.split()[-1]
+
+
+def test_alias_slots_rotate_kinds_and_tiers():
+    slots = synth._alias_slots(16)
+    assert Counter(kind for _, kind in slots) == Counter({kind: 4 for kind in synth.ALIAS_KINDS})
+    assert [tier for tier, _ in slots] == [
+        "mid" if position % 2 == 0 else "low" for position in range(16)
+    ]
+    assert {kind for tier, kind in slots if tier == "mid"} == {"surname", "truncated"}
+    assert {kind for tier, kind in slots if tier == "low"} == {"trading", "initials"}
+
+
+def test_choose_aliases_raises_when_a_slot_has_no_candidate():
+    contacts = [
+        synth.Contact(f"C-{index}", f"Alpha Beta {index}", f"ALPHA BETA {index}")
+        for index in range(1, 5)
+    ]
+    people = {contact.id: False for contact in contacts}
+    with pytest.raises(RuntimeError, match="change the seed"):
+        synth._choose_aliases(
+            synth.MEMORY_SPEC, contacts, people, random.Random(0), _FixedCompany()
+        )
 
 
 def test_alias_passes_thresholds(monkeypatch):

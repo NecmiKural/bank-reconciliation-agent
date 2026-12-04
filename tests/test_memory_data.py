@@ -72,6 +72,22 @@ def derived_aliases(memory):
     return aliases
 
 
+def alias_kind(alias, payee):
+    """Classify an alias by shape alone, against its contact's legal payee."""
+    words = payee.split()
+    if " " not in alias and payee.replace(" ", "").startswith(alias):
+        return "truncated"
+    if len(words) >= 3 and alias.split() == [
+        "".join(word[0] for word in words[:-1]),
+        words[-1],
+    ]:
+        return "initials"
+    parts = alias.split()
+    if len(parts) >= 2 and words[-1].startswith(parts[0]) and words[0].startswith(parts[1]):
+        return "surname"
+    return "trading"
+
+
 def memory_payees(memory):
     return {
         by_id(dataset.lines)[label.line_id].payee
@@ -218,6 +234,23 @@ def test_aliases_derived_from_labels(memory):
             if invoices[i].contact_id in aliases
         }
         assert used == set(aliases), f"period {index} misses an alias payer"
+
+
+def test_alias_kinds_are_mixed(memory):
+    payees = {contact.id: contact.payee for contact in memory.contacts}
+    aliases = derived_aliases(memory)
+    kinds = Counter(alias_kind(alias, payees[cid]) for cid, alias in aliases.items())
+    for kind in ("surname", "trading", "truncated", "initials"):
+        assert kinds[kind] >= 3, kinds
+    for contact_id, alias in aliases.items():
+        payee = payees[contact_id]
+        kind = alias_kind(alias, payee)
+        score = synth.trigram_similarity(alias, payee)
+        if kind in ("surname", "truncated"):
+            assert 0.3 <= score < 0.5, (kind, alias, payee, score)
+        elif kind == "trading":
+            assert score < 0.3, (kind, alias, payee, score)
+            assert not set(alias.split()) & set(payee.split()), (alias, payee)
 
 
 def test_alias_payers_never_quote_or_typo(memory):
