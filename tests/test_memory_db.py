@@ -440,6 +440,53 @@ def test_resolve_counts_what_a_part_paid_invoice_still_owes(conn, ds, scopes):
     assert status == "paid"
 
 
+def test_a_split_resolve_counts_what_a_part_paid_invoice_still_owes(conn, ds, scopes):
+    """A split resolve shares the line by what each invoice still owes, not by face amount."""
+    scope = scopes("resolve-split-balance")
+    partial = next(label for label in ds.labels if label.case == "partial")
+    approve_match(conn, ds, scope, "split-balance-part", label=partial, memory_on=False)
+    (first_invoice,) = partial.invoice_ids
+    first_face = next(i.amount_cents for i in ds.invoices if i.id == first_invoice)
+    paid = next(x.amount_cents for x in ds.lines if x.id == partial.line_id)
+    owed = first_face - paid
+
+    exact = next(label for label in ds.labels if label.case == "exact")
+    (second_invoice,) = exact.invoice_ids
+    assert second_invoice != first_invoice
+    second_face = next(i.amount_cents for i in ds.invoices if i.id == second_invoice)
+    statuses = dict(
+        conn.execute(
+            "SELECT id, status FROM ledger.invoice WHERE id = ANY(%s)",
+            [[first_invoice, second_invoice]],
+        ).fetchall()
+    )
+    assert statuses == {first_invoice: "open", second_invoice: "open"}
+
+    no_matches = [label.line_id for label in ds.labels if label.case == "no_match"]
+    faces = escalate_line(
+        conn, scope, no_matches[0], first_face + second_face, "split-balance-faces"
+    )
+    with pytest.raises(ValueError, match="add up"):
+        db.resolve(conn, faces, [first_invoice, second_invoice])
+
+    owes = escalate_line(conn, scope, no_matches[1], owed + second_face, "split-balance-owed")
+    db.resolve(conn, owes, [first_invoice, second_invoice], actor="tester")
+    posted = dict(
+        conn.execute(
+            "SELECT invoice_id, amount_cents FROM ledger.allocation WHERE bank_line_id = %s",
+            [no_matches[1]],
+        ).fetchall()
+    )
+    assert posted == {first_invoice: owed, second_invoice: second_face}
+    settled = dict(
+        conn.execute(
+            "SELECT id, status FROM ledger.invoice WHERE id = ANY(%s)",
+            [[first_invoice, second_invoice]],
+        ).fetchall()
+    )
+    assert settled == {first_invoice: "paid", second_invoice: "paid"}
+
+
 def test_resolve_accepts_the_most_invoices_a_payment_can_settle(conn, ds, scopes):
     scope = scopes("max-invoices")
     label = next(

@@ -345,6 +345,14 @@ def _open_invoices(conn: psycopg.Connection, wanted: list[str], resolving: bool)
     return invoices
 
 
+def _allocated(conn: psycopg.Connection, invoice_id: str) -> int:
+    """What is already allocated to one invoice, zero when nothing is."""
+    return conn.execute(
+        "SELECT coalesce(sum(amount_cents), 0) FROM ledger.allocation WHERE invoice_id = %s",
+        [invoice_id],
+    ).fetchone()[0]
+
+
 def _post_split(
     conn: psycopg.Connection,
     proposal: _Proposal,
@@ -353,10 +361,18 @@ def _post_split(
     line_cents: int,
     actor: str,
 ) -> str | None:
-    if sum(amount for _, amount, _ in invoices) != line_cents:
+    # An approval posts the face amounts the verifier checked, as it did before resolve
+    # existed; a resolve posts what each invoice still owes after earlier part payments.
+    if action == "approved":
+        shares = [(invoice_id, cents) for invoice_id, cents, _ in invoices]
+    else:
+        shares = [
+            (invoice_id, cents - _allocated(conn, invoice_id)) for invoice_id, cents, _ in invoices
+        ]
+    if sum(cents for _, cents in shares) != line_cents:
         raise ValueError("the invoices of a split must add up to the line")
     posted = []
-    for invoice_id, cents, _ in invoices:
+    for invoice_id, cents in shares:
         conn.execute(ALLOCATE_SQL, [proposal.line_id, invoice_id, None, cents, actor])
         conn.execute("UPDATE ledger.invoice SET status = 'paid' WHERE id = %s", [invoice_id])
         posted.append(invoice_id)
@@ -372,10 +388,7 @@ def _post_single(
     actor: str,
 ) -> str | None:
     ((invoice_id, amount, _),) = invoices
-    before = conn.execute(
-        "SELECT coalesce(sum(amount_cents), 0) FROM ledger.allocation WHERE invoice_id = %s",
-        [invoice_id],
-    ).fetchone()[0]
+    before = _allocated(conn, invoice_id)
     if action == "resolved" and line_cents > amount - before:
         raise ValueError(
             "the line is larger than what the invoice still owes; an overpayment cannot be posted"

@@ -109,3 +109,9 @@ Notable mistakes a coding agent made in this repository, and how they were caugh
 - **Proposed:** the brief for the reviewer resolve said to refuse a line larger than the invoice "net of what it already holds", and the code refused a line only when `amount < line - before`, which adds the earlier part payment to the invoice instead of taking it off. On an invoice already part paid, a reviewer could post a line larger than what the invoice still owed. Every resolve test used an invoice with nothing allocated, so they all passed, and mutation testing reported the swapped sign as an equivalent mutant.
 - **How it was caught:** reading the posting code in review, because an equivalent mutant on a money check is a claim worth checking by hand.
 - **What changed:** the check refuses a line larger than `amount - before`. A test part pays an invoice first, then resolves one line a cent over the balance (refused) and one line equal to it (posted, invoice paid). No recorded run used resolve.
+
+## 2026-12-04: a split resolve paid a part-paid invoice in full
+
+- **Proposed:** `db.resolve` over several invoices reused the approval's split check, which adds up the invoices' face amounts. An invoice already part paid was allocated its full amount again and marked paid, so its allocations came to more than it was ever owed. The single-invoice resolve counted the balance; the split path did not.
+- **How it was caught:** an automated code reviewer on the pull request.
+- **What changed:** a split resolve shares the line by what each invoice still owes and must add up to that exactly. An approved split still posts the face amounts the verifier checked, as it did before resolve existed. A test part pays an invoice, then refuses a line equal to the face amounts and posts one equal to the balances. No recorded run used resolve.
