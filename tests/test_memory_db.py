@@ -1,14 +1,17 @@
 """Reviewer memory against a real database: only a reviewer writes it, from verified columns."""
 
+import dataclasses
 import itertools
 import os
+import time
 
 import psycopg
 import pytest
 
-from recon import cli, db, memory, runstate, synth, tools
+from recon import cli, db, evaluate, memory, runstate, synth, tools
 from recon.agent import LineResult
 from recon.policy import Verdict
+from recon.redact import redact
 from recon.score import Decision
 
 
@@ -98,6 +101,19 @@ def test_agent_reads_memory_but_cannot_write_or_delete_it(conn, ds):
             conn.execute(statement)
     with pytest.raises(psycopg.errors.InsufficientPrivilege), db.as_role(conn, "recon_reviewer"):
         conn.execute("DELETE FROM memory.payer")
+    # The reviewer may not change the payer or the contact of a row either, only its status,
+    # approvals and provenance.
+    for statement in (
+        "UPDATE memory.payer SET payee = 'P'",
+        "UPDATE memory.payer SET contact_id = 'A-C001'",
+    ):
+        with (
+            pytest.raises(psycopg.errors.InsufficientPrivilege),
+            db.as_role(conn, "recon_reviewer"),
+        ):
+            conn.execute(statement)
+    with db.as_role(conn, "recon_reviewer"):
+        assert conn.execute("SELECT count(*) FROM memory.payer").fetchone()[0] >= 0
 
 
 def test_an_approval_writes_one_row_from_verified_columns(conn, ds, scopes):
@@ -177,6 +193,7 @@ def test_rejecting_a_memory_backed_proposal_revokes_its_row(conn, ds, scopes):
                 Verdict(False, "review"),
             )
         ],
+        memory=(scope.business, scope.scope),
     )
     (pid,) = conn.execute("SELECT id FROM queue.proposal WHERE run_id = 'm2'").fetchone()
     assert db.review(conn, pid, approve=False, note="wrong payer", actor="tester") == "revoked"
@@ -198,6 +215,89 @@ def test_rejecting_a_memory_backed_proposal_revokes_its_row(conn, ds, scopes):
     assert again == "learned"
     (active,) = memory.rows(conn, "A", scope.scope)
     assert (active.status, active.approvals) == ("active", 1)
+
+
+def test_a_proposal_with_memory_off_cannot_name_a_memory_row(conn, ds, scopes):
+    scope = scopes("memory-off-row")
+    outcome, label = approve_match(conn, ds, scope, "m1")
+    assert outcome == "learned"
+    (row,) = memory.rows(conn, "A", scope.scope)
+    db.reset(conn, ds)
+    with pytest.raises(psycopg.errors.CheckViolation):
+        db.queue(
+            conn,
+            "m2",
+            [
+                (
+                    Decision(label.line_id, "match", label.invoice_ids, memory=row.id),
+                    Verdict(False, "review"),
+                )
+            ],
+        )
+
+
+def test_a_rejection_revokes_only_a_row_of_its_own_scope_payee_and_contact(conn, ds, scopes):
+    scope = scopes("revoke-guard")
+    other_scope = scopes("revoke-guard-other")
+    outcome, label = approve_match(conn, ds, scope, "g1")
+    assert outcome == "learned"
+    (row,) = memory.rows(conn, "A", scope.scope)
+    db.reset(conn, ds)
+
+    def reject(run_id, line_id, invoice_ids, between):
+        db.queue(
+            conn,
+            run_id,
+            [
+                (
+                    Decision(line_id, "match", invoice_ids, memory=row.id),
+                    Verdict(False, "review"),
+                )
+            ],
+            memory=between,
+        )
+        (pid,) = conn.execute(
+            "SELECT id FROM queue.proposal WHERE run_id = %s", [run_id]
+        ).fetchone()
+        return db.review(conn, pid, approve=False, actor="tester")
+
+    # Another scope.
+    assert (
+        reject("g2", label.line_id, label.invoice_ids, (other_scope.business, other_scope.scope))
+        is None
+    )
+    # The same scope, but the line payee normalizes to something else than the row's payee.
+    conn.execute(
+        "UPDATE ledger.bank_line SET payee = %s WHERE id = %s",
+        ["ANOTHER PAYER", label.line_id],
+    )
+    assert reject("g3", label.line_id, label.invoice_ids, (scope.business, scope.scope)) is None
+    # The same scope and payee, but the proposal invoices belong to another contact.
+    db.reset(conn, ds)
+    contact = next(x for x in ds.invoices if x.id == label.invoice_ids[0]).contact_id
+    other_invoice = next(x for x in ds.invoices if x.contact_id != contact)
+    assert reject("g4", label.line_id, [other_invoice.id], (scope.business, scope.scope)) is None
+
+    (still,) = memory.rows(conn, "A", scope.scope)
+    assert still.status == "active"
+    assert len(still.provenance) == 1
+
+
+def test_a_run_whose_business_differs_refuses_to_teach(conn, ds, scopes):
+    scope = scopes("run-mismatch")
+    run_id = f"mismatch-{time.time_ns()}"
+    config = dataclasses.replace(
+        evaluate.run_config(ds, "deepseek-flash", "on", "direct", "all", None, ""),
+        business="B",
+    )
+    runstate.start(conn, run_id, config)
+    try:
+        outcome, _ = approve_match(conn, ds, scope, run_id)
+        assert outcome == "refused: the proposal names another business than its run"
+        assert count(conn, "ledger.allocation") == 1
+        assert memory.rows(conn, "A", scope.scope) == []
+    finally:
+        conn.execute("DELETE FROM runstate.run WHERE run_id = %s", [run_id])
 
 
 def test_resolve_settles_an_escalation_and_teaches_memory(conn, ds, scopes):
@@ -346,13 +446,26 @@ def test_approving_an_escalation_still_has_nothing_to_post(conn, ds, scopes):
     assert count(conn, "audit.approval") == 0
 
 
-def test_a_payee_with_personal_data_is_refused(conn, ds, scopes):
+@pytest.mark.parametrize(
+    ("payee", "normalized_is_clean"),
+    [
+        ("jane.doe@example.co.nz", True),
+        ("+64 21 555 0199", True),
+        ("MR T WILLIAMS 0215550199", True),
+        ("SMITH J 02-0123-0456789-000", True),
+        ("021 555 0199", False),
+    ],
+)
+def test_a_payee_with_personal_data_is_refused(conn, ds, scopes, payee, normalized_is_clean):
     scope = scopes("redacted")
     label = first_match(ds)
     conn.execute(
         "UPDATE ledger.bank_line SET payee = %s WHERE id = %s",
-        ["021 555 0199", label.line_id],
+        [payee, label.line_id],
     )
+    # The four payees whose normalized form hides the value prove the raw check refuses them.
+    normalized = synth.payee_descriptor(payee)
+    assert (redact(normalized) == normalized) is normalized_is_clean
     outcome, _ = approve_match(conn, ds, scope, "m1")
     assert outcome == "refused: the payee matches a redaction pattern"
     assert count(conn, "ledger.allocation") == 1

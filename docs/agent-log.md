@@ -121,3 +121,15 @@ Notable mistakes a coding agent made in this repository, and how they were caugh
 - **Proposed:** a durable run stored its business, data, model, prompt, defences, arm and limit, but not its mode or cassette, and `--mode` defaulted to `live`. A replay or record run resumed without repeating `--mode` would have sent its missing lines to the live provider and saved them with the cassette answers as one run.
 - **How it was caught:** an automated code reviewer on the pull request.
 - **What changed:** each run stores its mode and cassette; a resume refuses a different mode and takes an omitted `--mode` or `--cassette` from the stored run. Tests resume a replay without `--mode`, which stays on the cassette, and refuse a resume in another mode. No recorded run was resumed.
+
+## 2026-12-04: the personal-data refusal of memory read the normalized payee
+
+- **Proposed:** `db._remember` normalized the bank payee (upper case, punctuation stripped, cut to 20 characters) and only then asked `redact` whether it held personal data. An email such as `jane.doe@example.co.nz` becomes `JANE DOE EXAMPLE CO`, a `+64` number loses its plus, and a phone or bank account number after a name is cut by the 20 character limit, so all of them passed and a piece of the value was stored in memory.
+- **How it was caught:** review of PR 2 against the memory brief, by feeding the refusal the shapes the redaction patterns exist for.
+- **What changed:** memory refuses a payee when `redact` changes the raw `ledger.bank_line.payee` or its normalized form. A parametrized test refuses an email, a `+64` number, a phone and a bank account number cut by the limit, and the existing `021 555 0199` case, and checks that the first four pass the old normalized-only check. No recorded run used memory.
+
+## 2026-12-04: a proposal row decided which memory row a reject revoked
+
+- **Proposed:** `queue.proposal.memory_business`, `memory_scope` and `memory_row` are inserted by the agent role, and `db._revoke` revoked whatever row `memory_row` named, even for a proposal queued with memory off. `db._remember` trusted the proposal's business. The model cannot set these columns, but invariant 3 says memory comes only from verified columns, and a buggy or hostile agent-role insert could revoke or teach another scope's memory.
+- **How it was caught:** review of PR 2, by asking for each memory write which columns code verified and which it took from the agent role.
+- **What changed:** a reject revokes a row only when its business and scope equal the proposal's, its payee is the normalized payee of the proposal's bank line and its contact is the contact of the proposal's invoices. A schema CHECK makes `memory_row` require `memory_business`, so a proposal queued with memory off names no row. `_remember` refuses a proposal whose business differs from its stored run row; memory experiment runs have no run row, which a `NOTE:` names. The reviewer may update only `status`, `approvals` and `provenance` of `memory.payer`, and may read only `run_id` and `business` of `runstate.run`. Tests cover each guard and the column grant. No recorded run used memory.

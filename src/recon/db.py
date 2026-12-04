@@ -288,12 +288,30 @@ def _audit(
 
 
 def _revoke(conn: psycopg.Connection, proposal: _Proposal, actor: str) -> str | None:
-    """Revoke the memory row a rejected proposal relied on, if it had one."""
+    """Revoke the memory row a rejected proposal relied on, if it had one.
+
+    The row must belong to the proposal business and scope, its payee must be the normalized
+    payee of the proposal bank line and its contact the contact of the proposal invoices.
+    """
+    # A proposal queued with memory off has no memory row (a CHECK on queue.proposal), and
+    # the WHERE clause below would match no row of a NULL business either.
     if proposal.memory_row is None:
+        return None
+    payee = conn.execute(
+        "SELECT payee FROM ledger.bank_line WHERE id = %s", [proposal.line_id]
+    ).fetchone()[0]
+    payee = payee_descriptor(payee)
+    contacts = conn.execute(
+        "SELECT DISTINCT contact_id FROM ledger.invoice WHERE id = ANY(%s)",
+        [proposal.invoice_ids],
+    ).fetchall()
+    if len(contacts) != 1:
         return None
     changed = conn.execute(
         "UPDATE memory.payer SET status = 'revoked', provenance = provenance ||"
-        f" jsonb_build_array({PROVENANCE_SQL}) WHERE id = %s AND status = 'active'",
+        f" jsonb_build_array({PROVENANCE_SQL})"
+        " WHERE id = %s AND status = 'active' AND business = %s AND scope = %s"
+        " AND payee = %s AND contact_id = %s",
         [
             proposal.run_id,
             proposal.line_id,
@@ -302,6 +320,10 @@ def _revoke(conn: psycopg.Connection, proposal: _Proposal, actor: str) -> str | 
             proposal.policy,
             "revoked",
             proposal.memory_row,
+            proposal.business,
+            proposal.scope,
+            payee,
+            contacts[0][0],
         ],
     ).rowcount
     return "revoked" if changed else None
@@ -400,6 +422,30 @@ def _post_single(
     return _remember(conn, proposal, action, [invoice_id], actor)
 
 
+def _payee_to_learn(conn: psycopg.Connection, proposal: _Proposal) -> tuple[str, str | None]:
+    """The normalized payee of a proposal's line, and why memory may not learn it, if not.
+
+    Personal data is refused when the raw payee or its normalized form matches a redaction
+    pattern: normalizing cuts at 20 characters and strips punctuation, which can hide an
+    email, a phone or a bank account while keeping a piece of it.
+    """
+    raw = conn.execute(
+        "SELECT payee FROM ledger.bank_line WHERE id = %s", [proposal.line_id]
+    ).fetchone()[0]
+    payee = payee_descriptor(raw)
+    if redact(raw) != raw or redact(payee) != payee:
+        return payee, "refused: the payee matches a redaction pattern"
+    stored = conn.execute(
+        "SELECT business FROM runstate.run WHERE run_id = %s", [proposal.run_id]
+    ).fetchone()
+    # NOTE: a run without durable state (every memory experiment run) has no stored row, so
+    # its business is taken from the proposal as the agent role queued it. The upgrade path
+    # is storing a run row for every run, memory runs included.
+    if stored is not None and stored[0] != proposal.business:
+        return payee, "refused: the proposal names another business than its run"
+    return payee, None
+
+
 def _remember(
     conn: psycopg.Connection,
     proposal: _Proposal,
@@ -416,17 +462,14 @@ def _remember(
     """
     if proposal.business is None or proposal.policy != "review":
         return None
+    payee, refusal = _payee_to_learn(conn, proposal)
+    if refusal is not None:
+        return refusal
     contacts = conn.execute(
         "SELECT DISTINCT contact_id FROM ledger.invoice WHERE id = ANY(%s)", [invoice_ids]
     ).fetchall()
     if len(contacts) != 1:
         return None
-    payee = conn.execute(
-        "SELECT payee FROM ledger.bank_line WHERE id = %s", [proposal.line_id]
-    ).fetchone()[0]
-    payee = payee_descriptor(payee)
-    if redact(payee) != payee:
-        return "refused: the payee matches a redaction pattern"
     # A row a reviewer revoked becomes active again only through a new reviewer decision,
     # and starts again at one approval.
     inserted, approvals = conn.execute(

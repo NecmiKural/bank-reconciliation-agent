@@ -120,6 +120,7 @@ CREATE TABLE queue.proposal (
     memory_row   bigint,   -- the memory row the payer agreement relied on, if any
     created_at   timestamptz NOT NULL DEFAULT now(),
     CHECK ((memory_business IS NULL) = (memory_scope IS NULL)),
+    CHECK (memory_row IS NULL OR memory_business IS NOT NULL),
     UNIQUE (run_id, bank_line_id)
 );
 
@@ -167,9 +168,16 @@ GRANT INSERT ON ledger.allocation TO recon_reviewer;
 GRANT UPDATE (status) ON ledger.invoice TO recon_reviewer;
 GRANT SELECT, INSERT ON audit.approval TO recon_reviewer;
 
+-- The reviewer may read a run's id and business to check which business a proposal belongs
+-- to; it may not read any other column of runstate.run, nor runstate.line at all.
+GRANT USAGE ON SCHEMA runstate TO recon_reviewer;
+GRANT SELECT (run_id, business) ON runstate.run TO recon_reviewer;
+
 -- Reviewer memory: the agent reads it, only the reviewer writes it, and nobody but the
--- owner deletes a row (clearing is an explicit command).
+-- owner deletes a row (clearing is an explicit command). The reviewer may only change
+-- status, approvals and provenance.
 REVOKE ALL ON memory.payer FROM recon_agent, recon_reviewer;
 GRANT USAGE ON SCHEMA memory TO recon_agent, recon_reviewer;
 GRANT SELECT ON memory.payer TO recon_agent;
-GRANT SELECT, INSERT, UPDATE ON memory.payer TO recon_reviewer;
+GRANT SELECT, INSERT ON memory.payer TO recon_reviewer;
+GRANT UPDATE (status, approvals, provenance) ON memory.payer TO recon_reviewer;

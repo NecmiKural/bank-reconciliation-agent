@@ -5,7 +5,8 @@ the work it paid for. Resuming checks that the new run asks the same question (s
 model, prompt, defences, arm, limit and mode) and decides only the lines still missing.
 
 The tables live in `runstate`, which `db.reset` does not drop; only the owner connection
-writes them, so the agent and reviewer roles never see them.
+writes them. The agent role never sees them. The reviewer may read a run's id and business
+and nothing else, so it can check which business a proposal belongs to.
 """
 
 from __future__ import annotations
