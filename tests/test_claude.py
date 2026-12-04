@@ -190,6 +190,30 @@ def test_record_then_replay_gives_the_same_decisions_and_stores_no_key(tmp_path,
     assert "sk-ant" not in text and "x-api-key" not in text.lower()
 
 
+def test_a_repeated_key_replays_the_last_recording(tmp_path):
+    body = {
+        "model": SPEC.api_model,
+        "max_tokens": claude.MAX_TOKENS,
+        "system": [{"type": "text", "text": "system", "cache_control": {"type": "ephemeral"}}],
+        "tools": [],
+        "messages": [{"role": "user", "content": "hi"}],
+        **SPEC.extra_body,
+    }
+    key = llm.request_key(body)
+    entries = [
+        {
+            "key": key,
+            "latency_ms": 1.0,
+            "response": response([{"type": "text", "text": text}], stop="end_turn"),
+        }
+        for text in ("first", "second")
+    ]
+    cassette = tmp_path / "claude.jsonl"
+    cassette.write_text("".join(json.dumps(entry, sort_keys=True) + "\n" for entry in entries))
+    reply = claude.ClaudeLLM(SPEC, "replay", cassette).create(body)
+    assert reply.response["content"][0]["text"] == "second"
+
+
 def test_arms_match_the_models_that_can_run_them():
     evaluate.check_arm("claude-haiku-5-5", "ptc")
     evaluate.check_arm("claude-haiku-5-5", "direct")

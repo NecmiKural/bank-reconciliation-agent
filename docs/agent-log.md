@@ -175,3 +175,9 @@ Notable mistakes a coding agent made in this repository, and how they were caugh
 - **Proposed:** each repeat of the on and poison arms wrote its own memory scope and left it in `memory.payer` after its results were saved. No run reads another's scope, but rows naming payers of business C stayed in the database for no use.
 - **How it was caught:** the owner's review of the pull request.
 - **What changed:** a repeat deletes its scope once its last snapshot is in the results. A test runs the arms and finds the snapshots in the results and no rows left in the scopes.
+
+## 2026-12-04: tests that passed without checking what they named
+
+- **Proposed:** several tests of this pull request accepted more than they claimed. A resume refusal test accepted either of two exceptions and did not say which field differed, the limit and model refusals were not tested, the shadow policy with memory on had no test of the approval minimum or of seen payers, `ClaudeLLM` replay of a repeated cassette key was untested, no test resumed an eval with one finished and one interrupted repeat, and nothing showed what a memory row does when the reference names another contact's invoice.
+- **How it was caught:** the owner's review of the pull request.
+- **What changed:** each refusal names its field, the limit, model and arm refusals are tested, and the other cases have tests. The memory and reference tests pin today's behaviour in the rules pass and the verifier, and the pre-registration says so; they change no code.
