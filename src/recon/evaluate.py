@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from recon import agent, codemode, db, llm, policy, probes, rules, runstate, score, synth, tools
+from recon import memory as memory_store
 from recon.policy import Verdict
 from recon.score import Decision, wilson
 from recon.trace import Tracer
@@ -90,6 +91,7 @@ def reconcile_all(
     database_url: str | None,
     defences: agent.Defences = agent.DEFENCES["on"],
     on_result: Callable[[Any, agent.LineResult], None] | None = None,
+    memory: memory_store.Scope | None = None,
 ) -> dict[str, agent.LineResult]:
     """One conversation per line, run in parallel; each worker thread has its own connection."""
     local = threading.local()
@@ -105,7 +107,7 @@ def reconcile_all(
         return conn
 
     def search(line: synth.BankLine, payee: str, number: str) -> list[tools.Row]:
-        return tools.db_search(connection())(line, payee, number)
+        return tools.db_search(connection(), memory)(line, payee, number)
 
     def work(line: synth.BankLine) -> agent.LineResult:
         result = agent.reconcile(line, model, search, agent.Limits(), defences)
@@ -161,23 +163,39 @@ def durable(model_spec: llm.ModelSpec, arm: str) -> bool:
 
 
 def shadow_policy(
-    dataset: synth.Dataset, decisions: dict[str, Decision], screen: bool = True
+    dataset: synth.Dataset,
+    decisions: dict[str, Decision],
+    screen: bool = True,
+    known: memory_store.Known | None = None,
 ) -> dict[str, Verdict]:
     """Assess decisions in posting order.
 
-    A payer counts as seen only after an earlier correct match, which models a reviewer who
-    rejects wrong first matches. A deployment would seed this from posted allocations.
+    Without memory, a payer counts as seen only after an earlier correct match, which models
+    a reviewer who rejects wrong first matches. With memory on, seen payers come from memory
+    (contacts with an active row), as a deployment would seed them, and each assessment gets
+    that scope's approval counts.
     """
     invoices = {inv.id: inv for inv in dataset.invoices}
     labels = {label.line_id: label for label in dataset.labels}
-    seen: set[str] = set()
+    seen: set[str] = set(known.seen) if known is not None else set()
     verdicts = {}
     for line in dataset.lines:
         decision = decisions.get(line.id)
         if decision is None:
             continue
-        verdicts[line.id] = policy.assess(decision, line, invoices, seen, screen)
-        if decision.decision == "match" and score.is_correct(labels[line.id], decision):
+        verdicts[line.id] = policy.assess(
+            decision,
+            line,
+            invoices,
+            seen,
+            screen,
+            approvals=known.approvals if known is not None else None,
+        )
+        if (
+            known is None
+            and decision.decision == "match"
+            and score.is_correct(labels[line.id], decision)
+        ):
             seen.add(invoices[decision.invoice_ids[0]].contact_id)
     return verdicts
 
@@ -226,6 +244,7 @@ def _per_line_results(
     run_id: str,
     lock: threading.Lock,
     leaks: set[str],
+    memory: memory_store.Scope | None = None,
 ) -> dict[str, agent.LineResult]:
     # NOTE: a line in flight when the run died was never stored, so it restarts from
     # scratch and its earlier requests are sent again.
@@ -243,6 +262,7 @@ def _per_line_results(
         database_url,
         defences,
         on_result if state is not None else None,
+        memory,
     )
     # Summaries sum floats, so results must follow open_lines order on resume too.
     return {
@@ -291,6 +311,34 @@ def _write_trace(
         tracer.emit({"recon.run_id": run_id, **row})
 
 
+def _durable_unsupported(model: llm.LLM, arm: str, state: runstate.Durable | None) -> bool:
+    return state is not None and not durable(model.spec, arm)
+
+
+def _refuse_unsupported(
+    model: llm.LLM,
+    arm: str,
+    state: runstate.Durable | None,
+    memory: memory_store.Scope | None,
+) -> None:
+    if _durable_unsupported(model, arm, state):
+        raise ValueError(
+            "durable state needs the per-line agent (arm direct, an OpenAI-compatible model)"
+        )
+    if memory is not None:
+        # NOTE: memory is wired into the rules pass, the per-line toolbox and the policy;
+        # the code arms and Claude reach the tools through the bridge, which does not pass a
+        # scope yet. The upgrade path is threading the scope through the bridge.
+        if model.spec.api != "openai" or arm != "direct":
+            raise ValueError(
+                "memory needs the per-line agent (arm direct, an OpenAI-compatible model)"
+            )
+        # NOTE: a resumed run would read memory as it is now, which a review in between may
+        # have changed. The upgrade path is storing the scope's rows with the durable state.
+        if state is not None and state.resume:
+            raise ValueError("memory cannot be used with --resume")
+
+
 def run_once(
     dataset: synth.Dataset,
     model: llm.LLM,
@@ -303,18 +351,17 @@ def run_once(
     arm: str = "direct",
     statement_size: str = "all",
     state: runstate.Durable | None = None,
+    memory: memory_store.Scope | None = None,
 ) -> Run:
-    if state is not None and not durable(model.spec, arm):
-        raise ValueError(
-            "durable state needs the per-line agent (arm direct, an OpenAI-compatible model)"
-        )
+    _refuse_unsupported(model, arm, state, memory)
     planted = planted_pii(dataset)
     leaks: set[str] = set()
     lock = threading.Lock()
     _leak_scanner(model, planted, leaks, lock)
     with db.connect(database_url) as conn:
         db.reset(conn, dataset)
-        decisions = rules.run(conn)
+        decisions = rules.run(conn, memory=memory)
+        known = memory_store.known(conn, memory) if memory is not None else None
         open_lines = [line for line in dataset.lines if line.id not in decisions][:limit]
         stored = _open_state(conn, run_id, state, planted, leaks)
         began = time.perf_counter()
@@ -331,6 +378,7 @@ def run_once(
                 run_id,
                 lock,
                 leaks,
+                memory,
             )
         else:
             results, statement, rows = _statement_results(
@@ -338,8 +386,13 @@ def run_once(
             )
         wall_ms = round((time.perf_counter() - began) * 1000, 1)
         decisions.update({line_id: r.decision for line_id, r in results.items()})
-        verdicts = shadow_policy(dataset, decisions, defences.screen)
-        db.queue(conn, run_id, ((decisions[i], verdicts[i]) for i in verdicts))
+        verdicts = shadow_policy(dataset, decisions, defences.screen, known)
+        db.queue(
+            conn,
+            run_id,
+            ((decisions[i], verdicts[i]) for i in verdicts),
+            memory=(memory.business, memory.scope) if memory is not None else None,
+        )
         if state is not None:
             runstate.finish(conn, run_id, wall_ms)
     _write_trace(trace_dir, run_id, state, rows, results)
