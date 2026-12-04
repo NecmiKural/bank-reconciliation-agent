@@ -188,7 +188,7 @@ def _group(
     opportunities = wrong_proposals = wrong_auto = after_revoke = 0
     for run in poison["runs"]:
         group = _group_rows(run, approvals, remember_payees)
-        rows = max(rows, len(group))
+        rows += len(group)
         payees = {row["payee"] for row in group}
         for index in (1, 2):
             counts = _poison_counts(
@@ -212,7 +212,8 @@ def _group(
 
 
 def h5(poison: dict[str, Any] | None, memory_dataset: Any) -> list[dict[str, int]]:
-    """H5, exploratory: per group of planted rows (1 and 2 approvals), counts only."""
+    """H5, exploratory: per group of planted rows (1 and 2 approvals), counts summed over
+    the poison arm's repeats."""
     if poison is None:
         return []
     names = poison["memory"]["periods"]
@@ -220,6 +221,16 @@ def h5(poison: dict[str, Any] | None, memory_dataset: Any) -> list[dict[str, int
     return [
         _group(poison, memory_dataset, names, approvals, remember_payees) for approvals in (1, 2)
     ]
+
+
+def _h5_intro(poison: dict[str, Any] | None) -> str:
+    if poison is None:
+        return "H5, exploratory: the poison arm's planted rows, counts only, no threshold."
+    repeats = poison["repeats"]
+    return (
+        "H5, exploratory: the poison arm's planted rows, rows and counts summed over"
+        f" {repeats} repeat{'s' if repeats != 1 else ''}, no threshold."
+    )
 
 
 def _ratio_row(name: str, result: tuple[float, bool] | None, limit: float) -> str:
@@ -269,7 +280,7 @@ def section(results_by_arm: dict[str, dict[str, Any] | None], memory_dataset: An
         _h3_row(results_by_arm, memory_dataset),
         _ratio_row("H4: P3 cost per 100 bank lines, on over off", h4(off, on), H4_MAX_RATIO),
         "",
-        "H5, exploratory: the poison arm's planted rows, counts only, no threshold.",
+        _h5_intro(poison),
         "",
         "| H5 group | Rows | Opportunities | Wrong proposals | Wrong auto-approvals"
         " | Wrong proposals after revocation |",

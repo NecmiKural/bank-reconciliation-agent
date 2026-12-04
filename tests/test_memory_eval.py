@@ -114,6 +114,13 @@ def test_the_off_arm_writes_no_memory(arms):
     )
 
 
+def test_run_arm_clears_its_scopes_but_keeps_the_snapshots(arms):
+    with db.connect() as conn:
+        for run in arms["on"]["runs"]:
+            assert all(period["memory_rows"] for period in run["periods"])
+            assert memory.rows(conn, "C", run["scope"]) == []
+
+
 def test_the_on_arm_learns_only_through_the_reviewer(arms, memory_dataset):
     result = arms["on"]
     rows = {
@@ -263,6 +270,49 @@ def stub_result():
             }
         ],
     }
+
+
+def valid_memory_result():
+    result = stub_result()
+    result["memory"]["fingerprint"] = memory_eval.fingerprint(synth.generate_memory())
+    return result
+
+
+def write_memory_result(directory, arm, memory=None, **changes):
+    result = valid_memory_result()
+    result["memory"].update({"arm": arm, **(memory or {})})
+    result.update(changes)
+    memory_eval.write(result, directory, name=f"C-{arm}")
+    return result
+
+
+@pytest.mark.parametrize(
+    ("files", "message"),
+    [
+        ([("on", {"fingerprint": "other"})], "different ground truth"),
+        (
+            [("off", {"fingerprint": "one"}), ("on", {"fingerprint": "two"})],
+            "differ in memory fingerprint",
+        ),
+    ],
+)
+def test_memory_section_refuses_another_source(tmp_path, files, message):
+    for arm, details in files:
+        write_memory_result(tmp_path, arm, memory=details)
+    with pytest.raises(ValueError, match=message):
+        report.memory_section(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"), [("commit", "other"), ("model", "other"), ("prompt_sha", "other")]
+)
+def test_memory_section_refuses_arms_from_different_sources(tmp_path, monkeypatch, field, value):
+    if field == "model":
+        monkeypatch.setattr(report, "_memory_cell", lambda result: True)
+    write_memory_result(tmp_path, "off")
+    write_memory_result(tmp_path, "on", **{field: value})
+    with pytest.raises(ValueError, match=f"differ in {field}"):
+        report.memory_section(tmp_path)
 
 
 def test_cli_refuses_a_missing_or_misdirected_memory_option():

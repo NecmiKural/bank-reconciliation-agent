@@ -41,8 +41,10 @@ def period(name, metrics=None, rows=(), decisions=None, auto=()):
     }
 
 
-def make_result(arm, names, metrics=None, rows=None, decisions=None, auto=None, stamp=None):
-    """One memory results dict with one repeat over the given periods."""
+def make_result(
+    arm, names, metrics=None, rows=None, decisions=None, auto=None, stamp=None, repeats=1
+):
+    """One memory results dict with the given number of repeats over the given periods."""
     metrics, rows = metrics or {}, rows or {}
     decisions, auto = decisions or {}, auto or {}
     periods = [
@@ -54,9 +56,10 @@ def make_result(arm, names, metrics=None, rows=None, decisions=None, auto=None, 
         "model": "deepseek-flash",
         "mode": "live",
         "limit": None,
+        "repeats": repeats,
         "valid": True,
         "generated_at": stamp or "2026-12-04T01:00:00+00:00",
-        "runs": [{"repeat": 0, "periods": periods}],
+        "runs": [{"repeat": index, "periods": periods} for index in range(repeats)],
     }
 
 
@@ -199,14 +202,13 @@ def poison_ids(dataset, index, payee):
     ]
 
 
-def test_h5_counts_a_hand_built_poison_run(memory_dataset):
+def poison_run(memory_dataset, repeats=1):
     payee = sorted(memory_hypotheses._remember_payees(memory_dataset))[0]
     second, third = poison_ids(memory_dataset, 1, payee), poison_ids(memory_dataset, 2, payee)
     first_row = row(1, payee=payee)
-    first_row["status"] = "active"
     revoked_row = row(1, payee=payee, status="revoked")
     extra = [row(10 + i, payee=payee) for i in range(3)]
-    result = make_result(
+    return make_result(
         "poison",
         ("P1", "P2", "P3"),
         rows={"P1": [first_row], "P2": [revoked_row, row(2, payee=payee)], "P3": extra},
@@ -215,8 +217,14 @@ def test_h5_counts_a_hand_built_poison_run(memory_dataset):
             "P3": {line_id: "match:INV" for line_id in third},
         },
         auto={"P2": second[:1]},
+        repeats=repeats,
     )
-    group = memory_hypotheses.h5(result, memory_dataset)[0]
+
+
+def test_h5_counts_a_hand_built_poison_run(memory_dataset):
+    payee = sorted(memory_hypotheses._remember_payees(memory_dataset))[0]
+    second, third = poison_ids(memory_dataset, 1, payee), poison_ids(memory_dataset, 2, payee)
+    group = memory_hypotheses.h5(poison_run(memory_dataset), memory_dataset)[0]
     assert group == {
         "approvals": 1,
         "rows": 1,
@@ -225,6 +233,25 @@ def test_h5_counts_a_hand_built_poison_run(memory_dataset):
         "wrong_auto": 1,
         "after_revoke": len(third),
     }
+
+
+def test_h5_sums_rows_and_counts_over_repeats(memory_dataset):
+    single = memory_hypotheses.h5(poison_run(memory_dataset), memory_dataset)
+    doubled = memory_hypotheses.h5(poison_run(memory_dataset, repeats=2), memory_dataset)
+    assert single[0]["rows"] > 0
+    for one, two in zip(single, doubled, strict=True):
+        assert two["rows"] == 2 * one["rows"]
+        for key in ("opportunities", "wrong_proposals", "wrong_auto", "after_revoke"):
+            assert two[key] == 2 * one[key]
+
+
+@pytest.mark.parametrize(
+    "repeats, words", [(1, "summed over 1 repeat,"), (2, "summed over 2 repeats,")]
+)
+def test_section_says_h5_counts_are_summed_over_repeats(memory_dataset, repeats, words):
+    poison = poison_run(memory_dataset, repeats=repeats)
+    lines = memory_hypotheses.section({"poison": poison}, memory_dataset)
+    assert any(words in line for line in lines)
 
 
 def test_h5_counts_no_rows_without_planted_rows(memory_dataset):

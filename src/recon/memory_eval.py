@@ -232,6 +232,20 @@ def _period_record(
     return record, healthy
 
 
+def _scope_for(arm: str, stamp: datetime, k: int) -> memory.Scope | None:
+    if arm == "off":
+        return None
+    return memory.Scope("C", f"{arm}-{stamp:%Y%m%dT%H%M%SZ}-r{k}")
+
+
+def _clear_scope(scope: memory.Scope | None, database_url: str | None) -> None:
+    """Delete a repeat's scope after its last snapshot is in the results."""
+    if scope is None:
+        return
+    with db.connect(database_url) as conn:
+        memory.clear(conn, scope.business, scope.scope)
+
+
 def _run_repeat(
     arm: str,
     memory_dataset: synth.MemoryDataset,
@@ -248,7 +262,7 @@ def _run_repeat(
     model_factory: Callable[[str], Any] | None,
 ) -> tuple[dict[str, Any], bool]:
     salt = f"memory-{arm}-r{k}"
-    scope = None if arm == "off" else memory.Scope("C", f"{arm}-{stamp:%Y%m%dT%H%M%SZ}-r{k}")
+    scope = _scope_for(arm, stamp, k)
 
     def default_factory(value: str) -> Any:
         return evaluate.make_model(spec, mode, cassette, value)
@@ -278,6 +292,7 @@ def _run_repeat(
         )
         records.append(record)
         healthy = healthy and period_healthy
+    _clear_scope(scope, database_url)
     repeat = {
         "repeat": k,
         "salt": salt,

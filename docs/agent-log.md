@@ -157,3 +157,21 @@ Notable mistakes a coding agent made in this repository, and how they were caugh
 - **Proposed:** `recon run --resume` on a run that had already finished rebuilt the books and queued its proposals a second time. An unknown run id or a refused resume ended in a traceback.
 - **How it was caught:** the owner's review of the pull request.
 - **What changed:** `recon run --resume` refuses a finished run before it touches the books or the queue; `recon eval --resume` may still summarize one. An unknown run id and a refused resume exit with one line. Tests cover each, and the question refusal tests now assert which field differs, for the limit and the model too.
+
+## 2026-12-04: H5 counted the rows of one repeat against the counts of all
+
+- **Proposed:** H5 took the largest number of planted rows found in any one repeat, but summed opportunities, wrong proposals and wrong auto-approvals over every repeat. With two or more repeats, each row count and the counts beside it came from different denominators, and the section did not say the counts were sums.
+- **How it was caught:** the owner's review of the pull request.
+- **What changed:** H5 sums the rows over repeats as it sums the counts, and the section says "rows and counts summed over N repeats". Tests build a poison run with two repeats and check both sums and the wording.
+
+## 2026-12-04: the memory report accepted results it could not compare
+
+- **Proposed:** `report.memory_section` read the newest results file of each arm and compared them, without checking that the files were made on today's business C or that the arms came from one commit, model and prompt. A file from an older generator, or arms recorded at different commits, would have been reported as one experiment.
+- **How it was caught:** the owner's review of the pull request.
+- **What changed:** the section refuses arms whose memory fingerprint, commit, model or prompt hash differ, and refuses a file whose fingerprint differs from business C regenerated now. A test covers each field and the regenerated fingerprint. No memory results file exists, so the README is unchanged.
+
+## 2026-12-04: experiment scopes stayed in memory after the run
+
+- **Proposed:** each repeat of the on and poison arms wrote its own memory scope and left it in `memory.payer` after its results were saved. No run reads another's scope, but rows naming payers of business C stayed in the database for no use.
+- **How it was caught:** the owner's review of the pull request.
+- **What changed:** a repeat deletes its scope once its last snapshot is in the results. A test runs the arms and finds the snapshots in the results and no rows left in the scopes.

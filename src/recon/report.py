@@ -628,6 +628,31 @@ def code_mode_section(results: list[dict], results_dir: Path) -> list[str]:
     ]
 
 
+MEMORY_SOURCE_FIELDS = ("memory fingerprint", "commit", "model", "prompt_sha")
+
+
+def _memory_identity(result: dict) -> dict[str, Any]:
+    return {
+        "memory fingerprint": result["memory"]["fingerprint"],
+        "commit": result["commit"],
+        "model": result["model"],
+        "prompt_sha": result["prompt_sha"],
+    }
+
+
+def _check_memory_sources(ordered: dict[str, dict], expected: str) -> None:
+    """Refuse arms from different sources or from different ground truth."""
+    identities = {arm: _memory_identity(result) for arm, result in ordered.items()}
+    for field in MEMORY_SOURCE_FIELDS:
+        values = {identity[field] for identity in identities.values()}
+        if len(values) > 1:
+            arms = ", ".join(sorted(identities))
+            raise ValueError(f"memory arms {arms} differ in {field}")
+    for arm, identity in identities.items():
+        if identity["memory fingerprint"] != expected:
+            raise ValueError(f"memory arm {arm}: results were made on different ground truth")
+
+
 def _memory_cell(result: dict) -> bool:
     """One full, valid, live or recorded memory run of the primary model."""
     return (
@@ -693,15 +718,16 @@ def memory_section(results_dir: Path) -> list[str]:
     """The reviewer-memory tables, empty until a memory results file exists."""
     # imported here, like hypotheses in code_mode_section, so loading the report for the
     # other sections does not load the experiment modules
-    from recon import memory_hypotheses
-    from recon.memory_eval import ARMS, file_name
+    from recon import memory_eval, memory_hypotheses
 
     latest = memory_cells(results_dir)
     if not latest:
         return []
-    ordered = {arm: latest[arm] for arm in ARMS if arm in latest}
+    ordered = {arm: latest[arm] for arm in memory_eval.ARMS if arm in latest}
+    memory_dataset = synth.generate_memory()
+    _check_memory_sources(ordered, memory_eval.fingerprint(memory_dataset))
     sources = ", ".join(
-        f"`results/{file_name(r)}` (commit `{r['commit']}`)" for r in ordered.values()
+        f"`results/{memory_eval.file_name(r)}` (commit `{r['commit']}`)" for r in ordered.values()
     )
     reviewers = {r["memory"]["reviewer"] for r in ordered.values()}
     text = (
@@ -719,7 +745,9 @@ def memory_section(results_dir: Path) -> list[str]:
         f"{text} Sources: {sources}.",
         "",
         *memory_table(ordered),
-        *memory_hypotheses.section({arm: latest.get(arm) for arm in ARMS}, synth.generate_memory()),
+        *memory_hypotheses.section(
+            {arm: latest.get(arm) for arm in memory_eval.ARMS}, memory_dataset
+        ),
     ]
 
 
