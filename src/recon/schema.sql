@@ -120,6 +120,7 @@ CREATE TABLE queue.proposal (
     memory_row   bigint,   -- the memory row the payer agreement relied on, if any
     created_at   timestamptz NOT NULL DEFAULT now(),
     CHECK ((memory_business IS NULL) = (memory_scope IS NULL)),
+    CHECK (memory_row IS NULL OR memory_business IS NOT NULL),  -- a row needs memory on
     UNIQUE (run_id, bank_line_id)
 );
 
@@ -168,8 +169,10 @@ GRANT UPDATE (status) ON ledger.invoice TO recon_reviewer;
 GRANT SELECT, INSERT ON audit.approval TO recon_reviewer;
 
 -- Reviewer memory: the agent reads it, only the reviewer writes it, and nobody but the
--- owner deletes a row (clearing is an explicit command).
+-- owner deletes a row (clearing is an explicit command). The reviewer may only move a row
+-- between active and revoked; its business, scope, payee and contact are code-verified.
 REVOKE ALL ON memory.payer FROM recon_agent, recon_reviewer;
 GRANT USAGE ON SCHEMA memory TO recon_agent, recon_reviewer;
 GRANT SELECT ON memory.payer TO recon_agent;
-GRANT SELECT, INSERT, UPDATE ON memory.payer TO recon_reviewer;
+GRANT SELECT, INSERT ON memory.payer TO recon_reviewer;
+GRANT UPDATE (status, approvals, provenance) ON memory.payer TO recon_reviewer;

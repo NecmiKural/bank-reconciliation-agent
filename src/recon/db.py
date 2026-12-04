@@ -212,6 +212,34 @@ PROPOSAL_SQL = (
     " memory_scope, memory_row, run_id FROM queue.proposal WHERE id = %s"
 )
 
+# The business of the stored run a proposal belongs to. The roles never read runstate, so
+# this runs on the owner connection, before the reviewer role is entered.
+RUN_BUSINESS_SQL = (
+    "SELECT r.business FROM queue.proposal p JOIN runstate.run r ON r.run_id = p.run_id"
+    " WHERE p.id = %s"
+)
+
+
+def _run_business(conn: psycopg.Connection, proposal_id: int) -> str | None:
+    """The business of the stored run that queued a proposal, or None if it has no row."""
+    if conn.execute("SELECT to_regclass('runstate.run')").fetchone()[0] is None:
+        return None  # a fresh database has not run schema.sql yet (cf. runstate._table_exists)
+    row = conn.execute(RUN_BUSINESS_SQL, [proposal_id]).fetchone()
+    return row[0] if row else None
+
+
+def _load_proposal(conn: psycopg.Connection, proposal_id: int) -> _Proposal:
+    """The proposal to decide, refused if it does not exist or was already decided."""
+    row = conn.execute(PROPOSAL_SQL, [proposal_id]).fetchone()
+    if row is None:
+        raise LookupError(f"no proposal {proposal_id}")
+    decided = conn.execute(
+        "SELECT 1 FROM audit.approval WHERE proposal_id = %s", [proposal_id]
+    ).fetchone()
+    if decided:
+        raise ValueError(f"proposal {proposal_id} was already decided")
+    return _Proposal(*row)
+
 
 def _decide(
     conn: psycopg.Connection,
@@ -222,23 +250,26 @@ def _decide(
     actor: str,
 ) -> str | None:
     """The one transaction of a reviewer decision: audit row, posting and memory."""
+    run_business = _run_business(conn, proposal_id)
     with as_role(conn, "recon_reviewer"):
-        row = conn.execute(PROPOSAL_SQL, [proposal_id]).fetchone()
-        if row is None:
-            raise LookupError(f"no proposal {proposal_id}")
-        proposal = _Proposal(*row)
-        decided = conn.execute(
-            "SELECT 1 FROM audit.approval WHERE proposal_id = %s", [proposal_id]
-        ).fetchone()
-        if decided:
-            raise ValueError(f"proposal {proposal_id} was already decided")
-        resolving = _refuse(action, proposal)
-        wanted = _resolve_invoices(invoice_ids) if resolving else proposal.invoice_ids
+        proposal = _load_proposal(conn, proposal_id)
+        _refuse(action, proposal)
+        wanted, audit_ids = _wanted_invoices(action, proposal, invoice_ids)
         actor = actor or "reviewer"
-        _audit(conn, proposal_id, action, actor, note, wanted if resolving else None)
         if action == "rejected":
-            return _revoke(conn, proposal, actor)
-        return _post(conn, proposal, action, wanted, actor)
+            return _reject(conn, proposal, action, note, actor)
+        _audit(conn, proposal_id, action, actor, note, audit_ids)
+        return _post(conn, proposal, action, wanted, actor, run_business)
+
+
+def _wanted_invoices(
+    action: str, proposal: _Proposal, invoice_ids: list[str] | None
+) -> tuple[list[str], list[str] | None]:
+    """The invoices to post, and those the audit row names (only a resolve names any)."""
+    if action != "resolved":
+        return proposal.invoice_ids, None
+    wanted = _resolve_invoices(invoice_ids)
+    return wanted, wanted
 
 
 def _refuse(action: str, proposal: _Proposal) -> bool:
@@ -287,13 +318,48 @@ def _audit(
     )
 
 
+def _reject(
+    conn: psycopg.Connection, proposal: _Proposal, action: str, note: str, actor: str
+) -> str | None:
+    """Record a rejection and revoke the memory row it relied on."""
+    _audit(conn, proposal.id, action, actor, note, None)
+    return _revoke(conn, proposal, actor)
+
+
+def _single_contact(conn: psycopg.Connection, invoice_ids: list[str] | None) -> str | None:
+    """The one contact of some invoices, or None when they name none or several."""
+    contacts = conn.execute(
+        "SELECT DISTINCT contact_id FROM ledger.invoice WHERE id = ANY(%s)", [invoice_ids]
+    ).fetchall()
+    return contacts[0][0] if len(contacts) == 1 else None
+
+
+REVOKE_SQL = (
+    "UPDATE memory.payer SET status = 'revoked', provenance = provenance ||"
+    f" jsonb_build_array({PROVENANCE_SQL})"
+    " WHERE id = %s AND status = 'active' AND business = %s AND scope = %s"
+    " AND payee = %s AND contact_id = %s"
+)
+
+
 def _revoke(conn: psycopg.Connection, proposal: _Proposal, actor: str) -> str | None:
-    """Revoke the memory row a rejected proposal relied on, if it had one."""
-    if proposal.memory_row is None:
+    """Revoke the memory row a rejected proposal relied on, if it had one that matches.
+
+    The proposal columns memory_business, memory_scope and memory_row are inserted by the
+    agent role, so they are not trusted alone: the row must still be the one this decision
+    relied on, with the proposal's business and scope, the payee of the proposal's bank line
+    and the contact of its invoices, all read from the ledger.
+    """
+    if proposal.memory_row is None:  # a NULL business in the WHERE clause matches no row
         return None
+    contact = _single_contact(conn, proposal.invoice_ids)
+    if contact is None:
+        return None
+    payee = conn.execute(
+        "SELECT payee FROM ledger.bank_line WHERE id = %s", [proposal.line_id]
+    ).fetchone()[0]
     changed = conn.execute(
-        "UPDATE memory.payer SET status = 'revoked', provenance = provenance ||"
-        f" jsonb_build_array({PROVENANCE_SQL}) WHERE id = %s AND status = 'active'",
+        REVOKE_SQL,
         [
             proposal.run_id,
             proposal.line_id,
@@ -302,6 +368,10 @@ def _revoke(conn: psycopg.Connection, proposal: _Proposal, actor: str) -> str | 
             proposal.policy,
             "revoked",
             proposal.memory_row,
+            proposal.business,
+            proposal.scope,
+            payee_descriptor(payee),
+            contact,
         ],
     ).rowcount
     return "revoked" if changed else None
@@ -313,6 +383,7 @@ def _post(
     action: str,
     wanted: list[str],
     actor: str,
+    run_business: str | None,
 ) -> str | None:
     """Post an approval or a resolve, then teach memory what it confirmed."""
     line_cents = conn.execute(
@@ -325,8 +396,8 @@ def _post(
         raise ValueError("money out cannot settle customer invoices")
     invoices = _open_invoices(conn, wanted, action == "resolved")
     if len(invoices) > 1:
-        return _post_split(conn, proposal, action, invoices, line_cents, actor)
-    return _post_single(conn, proposal, action, invoices, line_cents, actor)
+        return _post_split(conn, proposal, action, invoices, line_cents, actor, run_business)
+    return _post_single(conn, proposal, action, invoices, line_cents, actor, run_business)
 
 
 def _open_invoices(conn: psycopg.Connection, wanted: list[str], resolving: bool) -> list[tuple]:
@@ -360,6 +431,7 @@ def _post_split(
     invoices: list[tuple],
     line_cents: int,
     actor: str,
+    run_business: str | None,
 ) -> str | None:
     # An approval posts the face amounts the verifier checked, as it did before resolve
     # existed; a resolve posts what each invoice still owes after earlier part payments.
@@ -376,7 +448,7 @@ def _post_split(
         conn.execute(ALLOCATE_SQL, [proposal.line_id, invoice_id, None, cents, actor])
         conn.execute("UPDATE ledger.invoice SET status = 'paid' WHERE id = %s", [invoice_id])
         posted.append(invoice_id)
-    return _remember(conn, proposal, action, posted, actor)
+    return _remember(conn, proposal, action, posted, actor, run_business)
 
 
 def _post_single(
@@ -386,6 +458,7 @@ def _post_single(
     invoices: list[tuple],
     line_cents: int,
     actor: str,
+    run_business: str | None,
 ) -> str | None:
     ((invoice_id, amount, _),) = invoices
     before = _allocated(conn, invoice_id)
@@ -397,7 +470,35 @@ def _post_single(
     if amount - before - line_cents <= FEE_TOLERANCE_CENTS:
         conn.execute("UPDATE ledger.invoice SET status = 'paid' WHERE id = %s", [invoice_id])
     # A part payment leaves the invoice open, and the match is still learned.
-    return _remember(conn, proposal, action, [invoice_id], actor)
+    return _remember(conn, proposal, action, [invoice_id], actor, run_business)
+
+
+def _memory_refusal(proposal: _Proposal, run_business: str | None) -> str | None:
+    """Why this decision teaches no memory, "" when memory is off, None when it may teach.
+
+    NOTE: a proposal whose run has no runstate.run row (the memory experiment and direct
+    queue calls in tests) has no loaded business to compare with, so it is trusted as today.
+    The upgrade path is to store the loaded business in a code-controlled table at db.reset
+    and compare with that.
+    """
+    if proposal.business is None or proposal.policy != "review":
+        return ""
+    if run_business is not None and run_business != proposal.business:
+        return "refused: the proposal memory business differs from its run"
+    return None
+
+
+def _memory_payee(conn: psycopg.Connection, line_id: str) -> str | None:
+    """The payee as memory stores it, or None when raw or normalized text holds personal data."""
+    row = conn.execute("SELECT payee FROM ledger.bank_line WHERE id = %s", [line_id]).fetchone()
+    descriptor = payee_descriptor(row[0])
+    if redact(row[0]) != row[0] or redact(descriptor) != descriptor:
+        return None
+    return descriptor
+
+
+def _learned(inserted: bool, approvals: int) -> str:
+    return "learned" if inserted or approvals == 1 else "strengthened"
 
 
 def _remember(
@@ -406,6 +507,7 @@ def _remember(
     action: str,
     invoice_ids: list[str],
     actor: str,
+    run_business: str | None,
 ) -> str | None:
     """Teach reviewer memory the payer agreement of a posted match, or say why not.
 
@@ -414,18 +516,14 @@ def _remember(
     text, no rationale, no memo and no reference can enter memory. Only a proposal queued
     with memory on and decided by a reviewer (policy review) writes anything.
     """
-    if proposal.business is None or proposal.policy != "review":
+    refusal = _memory_refusal(proposal, run_business)
+    if refusal is not None:
+        return refusal or None
+    contact = _single_contact(conn, invoice_ids)
+    if contact is None:
         return None
-    contacts = conn.execute(
-        "SELECT DISTINCT contact_id FROM ledger.invoice WHERE id = ANY(%s)", [invoice_ids]
-    ).fetchall()
-    if len(contacts) != 1:
-        return None
-    payee = conn.execute(
-        "SELECT payee FROM ledger.bank_line WHERE id = %s", [proposal.line_id]
-    ).fetchone()[0]
-    payee = payee_descriptor(payee)
-    if redact(payee) != payee:
+    payee = _memory_payee(conn, proposal.line_id)
+    if payee is None:
         return "refused: the payee matches a redaction pattern"
     # A row a reviewer revoked becomes active again only through a new reviewer decision,
     # and starts again at one approval.
@@ -441,7 +539,7 @@ def _remember(
             proposal.business,
             proposal.scope,
             payee,
-            contacts[0][0],
+            contact,
             proposal.run_id,
             proposal.line_id,
             proposal.id,
@@ -450,4 +548,4 @@ def _remember(
             action,
         ],
     ).fetchone()
-    return "learned" if inserted or approvals == 1 else "strengthened"
+    return _learned(inserted, approvals)

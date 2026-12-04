@@ -121,3 +121,21 @@ Notable mistakes a coding agent made in this repository, and how they were caugh
 - **Proposed:** a durable run stored its business, data, model, prompt, defences, arm and limit, but not its mode or cassette, and `--mode` defaulted to `live`. A replay or record run resumed without repeating `--mode` would have sent its missing lines to the live provider and saved them with the cassette answers as one run.
 - **How it was caught:** an automated code reviewer on the pull request.
 - **What changed:** each run stores its mode and cassette; a resume refuses a different mode and takes an omitted `--mode` or `--cassette` from the stored run. Tests resume a replay without `--mode`, which stays on the cassette, and refuse a resume in another mode. No recorded run was resumed.
+
+## 2026-12-04: memory refused personal data only in the raw payee
+
+- **Proposed:** `db.review` and `db.resolve` refused to remember a payee only when `redact` changed the raw bank payee. Memory stores the normalized form (`payee_descriptor`: upper case, punctuation stripped, cut to 20 characters), and a phone number or an account number can come out of that form in a shape the patterns did not test, so the check and the stored value were not the same string.
+- **How it was caught:** the owner's review of the pull request.
+- **What changed:** a payee is refused when `redact` changes the raw payee or its normalized form. The test that refused a local phone number now also refuses an email address, an international phone number, a name followed by a phone number and a name followed by a bank account number.
+
+## 2026-12-04: a rejection trusted the memory columns of the proposal
+
+- **Proposed:** rejecting a proposal revoked the row named in its `memory_row` column. That column, with `memory_business` and `memory_scope`, is inserted by the agent role, so a proposal could name a row of another business, scope, payee or contact and a rejection would revoke it. `_remember` likewise took the business from the proposal, the schema allowed a memory row without a business, and the reviewer role could update every column of `memory.payer`, the verified payee and contact included.
+- **How it was caught:** the owner's review of the pull request.
+- **What changed:** a revocation matches the row's business, scope, the normalized payee of the proposal's bank line and the one contact of its invoices, all read from the ledger, and a proposal made with memory off revokes nothing. A decision refuses a proposal whose memory business differs from its run's stored business; a NOTE marks that a run with no stored row is trusted. The schema requires `memory_business` with `memory_row`. The reviewer role may update only `status`, `approvals` and `provenance`; a test shows an update of `payee` or `contact_id` is refused. Tests cover each column a revocation checks. No recorded run used memory.
+
+## 2026-12-04: `recon review` printed an outcome before the call
+
+- **Proposed:** the review command printed "resolved" or "approved" before calling `db.resolve` or `db.review`, so a refused decision still showed a line saying it went through.
+- **How it was caught:** the owner's review of the pull request.
+- **What changed:** the command prints after the call returns. A test resolves with a refusal and finds no "resolved" line.

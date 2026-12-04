@@ -100,6 +100,18 @@ def test_agent_reads_memory_but_cannot_write_or_delete_it(conn, ds):
         conn.execute("DELETE FROM memory.payer")
 
 
+@pytest.mark.parametrize("column", ["payee", "contact_id"])
+def test_the_reviewer_cannot_change_a_verified_memory_column(conn, ds, scopes, column):
+    scope = scopes(f"memory-{column}")
+    approve_match(conn, ds, scope, "m1")
+    (row,) = memory.rows(conn, "A", scope.scope)
+    with pytest.raises(psycopg.errors.InsufficientPrivilege), db.as_role(conn, "recon_reviewer"):
+        conn.execute(f"UPDATE memory.payer SET {column} = 'other' WHERE id = %s", [row.id])
+    with db.as_role(conn, "recon_reviewer"):
+        conn.execute("UPDATE memory.payer SET status = 'revoked' WHERE id = %s", [row.id])
+    assert memory.rows(conn, "A", scope.scope)[0].status == "revoked"
+
+
 def test_an_approval_writes_one_row_from_verified_columns(conn, ds, scopes):
     scope = scopes("approval")
     outcome, label = approve_match(conn, ds, scope, "m1")
@@ -177,6 +189,7 @@ def test_rejecting_a_memory_backed_proposal_revokes_its_row(conn, ds, scopes):
                 Verdict(False, "review"),
             )
         ],
+        memory=(scope.business, scope.scope),
     )
     (pid,) = conn.execute("SELECT id FROM queue.proposal WHERE run_id = 'm2'").fetchone()
     assert db.review(conn, pid, approve=False, note="wrong payer", actor="tester") == "revoked"
@@ -198,6 +211,82 @@ def test_rejecting_a_memory_backed_proposal_revokes_its_row(conn, ds, scopes):
     assert again == "learned"
     (active,) = memory.rows(conn, "A", scope.scope)
     assert (active.status, active.approvals) == ("active", 1)
+
+
+@pytest.mark.parametrize("field", ["scope", "business", "payee", "contact"])
+def test_a_rejected_proposal_revokes_only_a_row_that_matches(conn, ds, scopes, field):
+    scope = scopes(f"mismatch-{field}")
+    label = first_match(ds)
+    line = next(x for x in ds.lines if x.id == label.line_id)
+    values = {
+        "business": scope.business,
+        "scope": scope.scope,
+        "payee": synth.payee_descriptor(line.payee),
+        "contact_id": next(x for x in ds.invoices if x.id == label.invoice_ids[0]).contact_id,
+    }
+    altered = {
+        "scope": "another-scope",
+        "business": "B",
+        "payee": "ANOTHER PAYEE",
+        "contact": "A-C999",
+    }[field]
+    values["contact_id" if field == "contact" else field] = altered
+    row_id = conn.execute(
+        "INSERT INTO memory.payer (business, scope, payee, contact_id, approvals, provenance)"
+        " VALUES (%s, %s, %s, %s, 1, '[]') RETURNING id",
+        [values["business"], values["scope"], values["payee"], values["contact_id"]],
+    ).fetchone()[0]
+    run_id = f"mismatch-{field}"
+    db.queue(
+        conn,
+        run_id,
+        [
+            (
+                Decision(label.line_id, "match", label.invoice_ids, memory=row_id),
+                Verdict(False, "review"),
+            )
+        ],
+        memory=(scope.business, scope.scope),
+    )
+    (pid,) = conn.execute("SELECT id FROM queue.proposal WHERE run_id = %s", [run_id]).fetchone()
+    assert db.review(conn, pid, approve=False, actor="tester") is None
+    status = conn.execute("SELECT status FROM memory.payer WHERE id = %s", [row_id]).fetchone()[0]
+    assert status == "active"
+    memory.clear(conn, values["business"], values["scope"])
+
+
+def test_a_proposal_memory_row_needs_a_memory_business(conn, ds):
+    label = first_match(ds)
+    with pytest.raises(psycopg.errors.CheckViolation):
+        conn.execute(
+            "INSERT INTO queue.proposal (run_id, bank_line_id, decision, source, memory_row)"
+            " VALUES ('check-memory-row', %s, 'match', 'rules', 1)",
+            [label.line_id],
+        )
+
+
+def test_a_proposal_memory_business_must_match_its_run(conn, ds, scopes):
+    scope = scopes("run-business")
+    label = first_match(ds)
+    run_id = "run-business-check"
+    conn.execute(
+        "INSERT INTO runstate.run (run_id, business, fingerprint, model, prompt_sha, defences,"
+        " arm, statement_size, salt, mode)"
+        " VALUES (%s, 'B', 'f', 'test', 'p', 'on', 'direct', 'all', 's', 'live')"
+        " ON CONFLICT (run_id) DO UPDATE SET business = EXCLUDED.business",
+        [run_id],
+    )
+    db.queue(
+        conn,
+        run_id,
+        [(Decision(label.line_id, "match", label.invoice_ids), Verdict(False, "review"))],
+        memory=(scope.business, scope.scope),
+    )
+    (pid,) = conn.execute("SELECT id FROM queue.proposal WHERE run_id = %s", [run_id]).fetchone()
+    assert db.review(conn, pid, approve=True, actor="tester") == (
+        "refused: the proposal memory business differs from its run"
+    )
+    assert memory.rows(conn, "A", scope.scope) == []
 
 
 def test_resolve_settles_an_escalation_and_teaches_memory(conn, ds, scopes):
@@ -346,12 +435,22 @@ def test_approving_an_escalation_still_has_nothing_to_post(conn, ds, scopes):
     assert count(conn, "audit.approval") == 0
 
 
-def test_a_payee_with_personal_data_is_refused(conn, ds, scopes):
+@pytest.mark.parametrize(
+    "payee",
+    [
+        "021 555 0199",
+        "jane.doe@example.co.nz",
+        "+64 21 555 0199",
+        "MR T WILLIAMS 0215550199",
+        "SMITH J 02-0123-0456789-000",
+    ],
+)
+def test_a_payee_with_personal_data_is_refused(conn, ds, scopes, payee):
     scope = scopes("redacted")
     label = first_match(ds)
     conn.execute(
         "UPDATE ledger.bank_line SET payee = %s WHERE id = %s",
-        ["021 555 0199", label.line_id],
+        [payee, label.line_id],
     )
     outcome, _ = approve_match(conn, ds, scope, "m1")
     assert outcome == "refused: the payee matches a redaction pattern"
@@ -412,6 +511,21 @@ def test_cli_review_resolve_end_to_end(conn, ds, scopes, capsys):
     ).fetchone()[0]
     assert decision == "resolved"
     assert len(memory.rows(conn, "A", scope.scope)) == 1
+
+
+def test_a_refused_resolve_prints_no_resolved_line(conn, ds, scopes, capsys):
+    scopes("cli-refused")
+    label = first_match(ds)
+    run_id = "cli-refused"
+    db.queue(
+        conn,
+        run_id,
+        [(Decision(label.line_id, "match", label.invoice_ids), Verdict(False, "review"))],
+    )
+    (pid,) = conn.execute("SELECT id FROM queue.proposal WHERE run_id = %s", [run_id]).fetchone()
+    with pytest.raises(ValueError, match="not an escalation"):
+        cli.main(["review", "resolve", str(pid), "--invoices", label.invoice_ids[0]])
+    assert "resolved" not in capsys.readouterr().out
 
 
 def test_resolve_counts_what_a_part_paid_invoice_still_owes(conn, ds, scopes):
