@@ -7,6 +7,7 @@ reads only the returned results dict.
 
 import json
 import os
+import re
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -151,6 +152,15 @@ def test_the_on_arm_is_safer_and_sends_fewer_matched_lines_to_the_agent(arms, me
     )
     assert memory_hypotheses.h2(arms["off"], arms["on"])[1] is True
     assert memory_hypotheses.h3(arms, memory_dataset)[0] == 0
+
+
+def test_the_preregistration_states_the_oracle_h1_ratio(arms):
+    """The Status table's oracle H1 ratio is the one the oracle arms reach on this data."""
+    text = (Path(__file__).parents[1] / "docs" / "memory-experiment.md").read_text()
+    stated = re.search(r"reaches an H1 ratio of about (0\.\d+)", text)
+    assert stated is not None
+    ratio, _holds = memory_hypotheses.h1(arms["off"], arms["on"])
+    assert f"{ratio:.2f}" == stated.group(1)
 
 
 def test_the_poison_arm_shows_the_planted_rows(arms, memory_dataset):
