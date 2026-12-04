@@ -17,6 +17,7 @@ from recon import (
     export,
     llm,
     memory,
+    memory_eval,
     report,
     retrieval,
     rule_compiler,
@@ -167,17 +168,18 @@ def cmd_run(args: argparse.Namespace) -> None:
 
 
 def cmd_eval(args: argparse.Namespace) -> None:
-    stored = _stored_config(f"{args.resume}-r0" if args.resume else None)
-    fill_defaults(args, stored)
-    cassette = args.cassette or default_cassette(
-        args.business, args.model, args.arm, args.statement_size
-    )
+    if args.business == "C":
+        _eval_memory(args)
+        return
+    if args.memory is not None:
+        raise SystemExit("--memory is only for --business C (the reviewer-memory experiment)")
+    fill_defaults(args, _resume_config(args))
     result = evaluate.evaluate(
         args.business,
         args.model,
         args.repeats,
         args.mode,
-        None if args.mode == "live" else cassette,
+        _eval_cassette(args),
         args.limit,
         args.workers,
         defences_name=args.defences,
@@ -190,6 +192,54 @@ def cmd_eval(args: argparse.Namespace) -> None:
         raise SystemExit("provider errors made this run invalid; results were not saved")
     if args.save:
         print(f"wrote {evaluate.write(result, args.out, args.name)}")
+
+
+def _resume_config(args: argparse.Namespace) -> runstate.RunConfig | None:
+    if args.resume is None:
+        return None
+    return _stored_config(f"{args.resume}-r0")
+
+
+def _eval_cassette(args: argparse.Namespace) -> Path | None:
+    cassette = args.cassette or default_cassette(
+        args.business, args.model, args.arm, args.statement_size
+    )
+    return None if args.mode == "live" else cassette
+
+
+def _memory_options(args: argparse.Namespace) -> None:
+    """Fill the eval defaults and refuse the options the memory experiment does not take."""
+    fill_defaults(args, None)
+    if args.memory is None:
+        raise SystemExit("--business C needs --memory off, on or poison")
+    if args.resume is not None:
+        raise SystemExit("the memory experiment does not resume; every repeat runs afresh")
+    if args.arm != "direct" or args.defences != "on":
+        raise SystemExit("the memory experiment runs arm direct with defences on")
+
+
+def _eval_memory(args: argparse.Namespace) -> None:
+    """One arm of the reviewer-memory experiment (src/recon/memory_eval.py)."""
+    _memory_options(args)
+    cassette = (
+        args.cassette or Path("cassettes") / f"C-memory-{evaluate.safe_name(args.model)}.jsonl"
+    )
+    result = memory_eval.run_arm(
+        args.memory,
+        args.model,
+        args.repeats,
+        args.mode,
+        None if args.mode == "live" else cassette,
+        args.limit,
+        args.workers,
+    )
+    for run in result["runs"]:
+        for period in run["periods"]:
+            print(json.dumps({"repeat": run["repeat"], **period["metrics"]}, sort_keys=True))
+    if not result["valid"]:
+        raise SystemExit("provider errors made this run invalid; results were not saved")
+    if args.save:
+        print(f"wrote {memory_eval.write(result, args.out, args.name)}")
 
 
 def cmd_rules_compile(args: argparse.Namespace) -> None:
@@ -349,7 +399,8 @@ def main(argv: list[str] | None = None) -> None:
         ("eval", cmd_eval, "repeated runs, measured; writes results/*.json"),
     ):
         p = sub.add_parser(name, help=text)
-        p.add_argument("--business", choices=sorted(SPECS), default=None)
+        businesses = sorted(SPECS) + (["C"] if name == "eval" else [])
+        p.add_argument("--business", choices=businesses, default=None)
         p.add_argument("--model", choices=sorted(llm.MODELS), default=None)
         p.add_argument("--mode", choices=("live", "record", "replay"), default="live")
         p.add_argument("--cassette", type=Path, default=None)
@@ -381,6 +432,12 @@ def main(argv: list[str] | None = None) -> None:
             p.add_argument("--out", type=Path, default=Path("results"))
             p.add_argument("--name", default=None, help="file name without .json")
             p.add_argument("--no-save", dest="save", action="store_false")
+            p.add_argument(
+                "--memory",
+                choices=memory_eval.ARMS,
+                default=None,
+                help="business C only: run the reviewer-memory experiment in this arm",
+            )
 
     p = sub.add_parser("rules-compile", help="turn one plain-English bank rule into a rule")
     p.add_argument("sentence")

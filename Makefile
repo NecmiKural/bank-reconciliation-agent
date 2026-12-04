@@ -1,5 +1,5 @@
 # Common tasks. Live targets read model keys from .env.
-.PHONY: db test baseline eval record-slice demo docker-demo sandbox-image replay-export
+.PHONY: db test baseline eval record-slice record-memory-slice eval-memory demo docker-demo sandbox-image replay-export
 
 db:
 	docker compose up -d --wait
@@ -31,6 +31,19 @@ record-slice: db
 	uv run --extra claude --env-file .env recon eval --business A --repeats 1 --limit 40 \
 		--mode record --model claude-haiku-5-5 --arm ptc --statement-size all \
 		--cassette tests/cassettes/A-slice-ptc.jsonl --out tests/cassettes --name A-slice-ptc
+
+# The 40-line business C slice the CI gate replays.
+record-memory-slice: db
+	rm -f tests/cassettes/C-slice.jsonl
+	uv run --env-file .env recon eval --business C --memory on --repeats 1 --limit 40 \
+		--mode record --cassette tests/cassettes/C-slice.jsonl --out tests/cassettes \
+		--name C-slice
+
+# The three arms of docs/memory-experiment.md, three repeats each.
+eval-memory: db
+	uv run --env-file .env recon eval --business C --memory off --repeats 3 --mode record
+	uv run --env-file .env recon eval --business C --memory on --repeats 3 --mode record
+	uv run --env-file .env recon eval --business C --memory poison --repeats 3 --mode record
 
 # Offline: replays the committed slice, no key needed.
 demo: db
