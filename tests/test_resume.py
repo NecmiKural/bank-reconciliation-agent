@@ -1,0 +1,416 @@
+"""A run that dies keeps the lines it decided, and resuming decides only the missing ones."""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+import psycopg
+import pytest
+
+from recon import agent, cli, db, evaluate, gate, llm, runstate, score, synth
+
+HERE = Path(__file__).parent
+CASSETTE = HERE / "cassettes" / "A-slice.jsonl"
+RECORDING = HERE / "cassettes" / "A-slice.json"
+
+
+@pytest.fixture(scope="module")
+def conn():
+    try:
+        c = db.connect()
+    except psycopg.OperationalError:
+        if os.environ.get("CI"):
+            raise
+        pytest.skip("Postgres not reachable; run `docker compose up -d --wait`")
+    db.reset(c, synth.generate(synth.SPECS[0]))
+    yield c
+    c.close()
+
+
+def recording() -> dict:
+    return json.loads(RECORDING.read_text())
+
+
+def first_half(tmp_path: Path) -> Path:
+    lines = CASSETTE.read_text().splitlines()
+    half = tmp_path / "half.jsonl"
+    half.write_text("\n".join(lines[: len(lines) // 2]) + "\n")
+    return half
+
+
+def newest_base(conn) -> str:
+    row = conn.execute(
+        "SELECT run_id FROM runstate.run ORDER BY started_at DESC, run_id DESC LIMIT 1"
+    ).fetchone()
+    run_id = row[0]
+    assert run_id.endswith("-r0"), run_id
+    return run_id[: -len("-r0")]
+
+
+def crashed_base(tmp_path: Path, conn, record: dict) -> str:
+    half = first_half(tmp_path)
+    with pytest.raises(llm.ReplayMiss):
+        evaluate.evaluate(
+            "A",
+            record["model"],
+            1,
+            "replay",
+            half,
+            record["limit"],
+            workers=1,
+            trace_dir=None,
+        )
+    return newest_base(conn)
+
+
+def replay(record: dict, cassette: Path, **kwargs) -> dict:
+    return evaluate.evaluate(
+        "A",
+        record["model"],
+        1,
+        "replay",
+        cassette,
+        record["limit"],
+        workers=1,
+        trace_dir=None,
+        **kwargs,
+    )
+
+
+def strip(value):
+    """Drop the fields that differ between two runs of the same replay."""
+    if isinstance(value, dict):
+        return {
+            key: strip(item)
+            for key, item in value.items()
+            if key not in {"generated_at", "commit", "run_id", "agent_wall_ms"}
+        }
+    if isinstance(value, list):
+        return [strip(item) for item in value]
+    return value
+
+
+def test_a_crashed_replay_keeps_the_lines_it_paid_for(tmp_path, conn):
+    record = recording()
+    base = crashed_base(tmp_path, conn, record)
+    assert base.startswith(f"A-{evaluate.safe_name(record['model'])}-on-2")  # no arm shape
+    stored = runstate.stored_lines(conn, f"{base}-r0")
+    assert 1 <= len(stored) <= 39
+    expected = record["runs"][0]["decisions_agent"]
+    assert set(stored) <= set(expected)
+    for line_id, result in stored.items():
+        assert evaluate.compact(result.decision) == expected[line_id]
+
+
+def test_resume_matches_an_uninterrupted_replay(tmp_path, conn, monkeypatch):
+    record = recording()
+    base = crashed_base(tmp_path, conn, record)
+    monkeypatch.setattr(llm, "CLAUDE_PRICES_CHECKED", "not this model's prices")
+    resumed = replay(record, CASSETTE, resume=base)
+    fresh = replay(record, CASSETTE)
+    assert strip(resumed) == strip(fresh)
+    assert gate.check(resumed, record) == []
+    assert resumed["prompt_sha"] == record["prompt_sha"]
+    assert resumed["prices_checked"] == llm.PRICES_CHECKED
+    assert resumed["statement_size"] is None
+
+
+def test_resume_calls_only_the_lines_it_has_not_stored(tmp_path, conn, monkeypatch):
+    record = recording()
+    base = crashed_base(tmp_path, conn, record)
+    stored = set(runstate.stored_lines(conn, f"{base}-r0"))
+    called: list[str] = []
+    original = evaluate.make_model
+
+    def make(spec, mode, cassette, salt=""):
+        model = original(spec, mode, cassette, salt)
+
+        def note(messages):
+            first = next(message["content"] for message in messages if message["role"] == "user")
+            assert first.startswith("Bank line ")
+            called.append(first.splitlines()[0].removeprefix("Bank line "))
+
+        model.on_request = note
+        return model
+
+    monkeypatch.setattr(evaluate, "make_model", make)
+    replay(record, CASSETTE, resume=base)
+    expected = set(record["runs"][0]["decisions_agent"])
+    assert set(called).isdisjoint(stored)
+    assert set(called) == expected - stored
+
+
+def test_resume_refuses_a_different_question(tmp_path, conn):
+    record = recording()
+    base = crashed_base(tmp_path, conn, record)
+    run_id = f"{base}-r0"
+    dataset = synth.generate(synth.SPECS[0])
+    config = evaluate.run_config(
+        dataset, record["model"], "on", "direct", "all", record["limit"], ""
+    )
+
+    with pytest.raises(runstate.ResumeRefused, match="prompt_sha"):
+        runstate.resume(conn, run_id, replace(config, prompt_sha="different"))
+    with pytest.raises(runstate.ResumeRefused, match="fingerprint"):
+        runstate.resume(conn, run_id, replace(config, fingerprint="different"))
+    with pytest.raises((runstate.ResumeRefused, SystemExit)):
+        cli.main(
+            [
+                "eval",
+                "--resume",
+                base,
+                "--defences",
+                "off",
+                "--mode",
+                "replay",
+                "--cassette",
+                str(CASSETTE),
+                "--repeats",
+                "1",
+                "--no-save",
+                "--workers",
+                "1",
+            ]
+        )
+
+
+def test_resume_refuses_a_non_per_line_arm():
+    record = recording()
+    with pytest.raises(ValueError, match="--resume works only"):
+        replay(record, CASSETTE, arm="sandbox", resume="anything")
+
+
+def test_sigkill_then_resume_queues_the_recording(tmp_path, conn, monkeypatch, capsys):
+    record = recording()
+    began = datetime.now(UTC)
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "recon.cli",
+            "run",
+            "--mode",
+            "replay",
+            "--cassette",
+            str(CASSETTE),
+            "--limit",
+            "40",
+            "--workers",
+            "1",
+        ],
+        cwd=tmp_path,
+        env=os.environ.copy(),
+    )
+    run_id = None
+    try:
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                pytest.fail("the run finished before it stored 5 lines that could be killed")
+            row = conn.execute(
+                "SELECT run_id FROM runstate.run WHERE started_at >= %s"
+                " ORDER BY started_at DESC, run_id DESC LIMIT 1",
+                [began],
+            ).fetchone()
+            if row is not None:
+                candidate = row[0]
+                stored = conn.execute(
+                    "SELECT count(*) FROM runstate.line WHERE run_id = %s", [candidate]
+                ).fetchone()[0]
+                if stored >= 5:
+                    if proc.poll() is not None:
+                        pytest.fail("the run finished before it could be killed")
+                    run_id = candidate
+                    proc.kill()
+                    break
+            time.sleep(0.005)
+        else:
+            pytest.fail("the run neither stored 5 lines nor finished in time")
+        proc.wait(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert run_id is not None
+
+    monkeypatch.chdir(tmp_path)  # traces go to a scratch folder
+    cli.main(
+        [
+            "run",
+            "--resume",
+            run_id,
+            "--mode",
+            "replay",
+            "--cassette",
+            str(CASSETTE),
+            "--workers",
+            "1",
+        ]
+    )
+    rows = conn.execute(
+        "SELECT bank_line_id, decision, invoice_ids, rule FROM queue.proposal WHERE run_id = %s",
+        [run_id],
+    ).fetchall()
+    queued = {
+        line_id: evaluate.compact(score.Decision(line_id, decision, tuple(invoice_ids), rule))
+        for line_id, decision, invoice_ids, rule in rows
+    }
+    expected = {
+        **record["runs"][0]["decisions_rules"],
+        **record["runs"][0]["decisions_agent"],
+    }
+    assert queued == expected
+    printed = {row.split()[1]: row for row in capsys.readouterr().out.splitlines() if " -> " in row}
+    for line_id, compact in record["runs"][0]["decisions_agent"].items():
+        if compact.startswith("match:"):
+            shown = printed[line_id].split(" -> match", 1)[1].split()[0]
+            assert sorted(shown.split(",")) == compact.removeprefix("match:").split(",")
+
+
+def test_resuming_a_finished_run_writes_its_trace_once(tmp_path, conn):
+    record = recording()
+    base = crashed_base(tmp_path, conn, record)
+    traces = tmp_path / "runs"
+
+    def resume_and_count() -> int:
+        evaluate.evaluate(
+            "A",
+            record["model"],
+            1,
+            "replay",
+            CASSETTE,
+            record["limit"],
+            workers=1,
+            trace_dir=traces,
+            resume=base,
+        )
+        return len((traces / f"{base}-r0" / "trace.jsonl").read_text().splitlines())
+
+    first = resume_and_count()
+    assert first > 0
+    assert resume_and_count() == first
+
+
+def test_cli_eval_resumes_and_saves_the_result(tmp_path, conn, monkeypatch):
+    record = recording()
+    base = crashed_base(tmp_path, conn, record)
+    monkeypatch.chdir(tmp_path)  # traces go to a scratch folder
+    out = tmp_path / "results"
+    cli.main(
+        [
+            "eval",
+            "--resume",
+            base,
+            "--mode",
+            "replay",
+            "--cassette",
+            str(CASSETTE),
+            "--repeats",
+            "1",
+            "--workers",
+            "1",
+            "--out",
+            str(out),
+        ]
+    )
+    (saved,) = out.glob("*.json")
+    assert gate.check(json.loads(saved.read_text()), record) == []
+
+
+def test_cli_eval_refuses_to_save_an_invalid_result(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        evaluate, "evaluate", lambda *args, **kwargs: {"aggregate": {}, "valid": False}
+    )
+    with pytest.raises(SystemExit, match="not saved"):
+        cli.main(["eval", "--mode", "replay", "--out", str(tmp_path)])
+    assert not list(tmp_path.glob("*.json"))
+
+
+class NoRunstate:
+    """A connection to a database that has not loaded schema.sql yet."""
+
+    def execute(self, *args):
+        return self
+
+    def fetchone(self):
+        return (None,)
+
+
+def test_a_database_without_runstate_has_no_stored_runs():
+    assert runstate.exists(NoRunstate(), "any") is False
+    with pytest.raises(LookupError):
+        runstate.load(NoRunstate(), "any")
+    moment = datetime(2026, 12, 4, 10, 30, 15, 123456, tzinfo=UTC)
+    assert runstate.free_stamp(NoRunstate(), str, moment) == moment.replace(microsecond=0)
+
+
+def a_config(**changes) -> runstate.RunConfig:
+    dataset = synth.generate(synth.SPECS[0])
+    config = evaluate.run_config(dataset, "deepseek-flash", "on", "direct", "all", 1, "")
+    return replace(config, **changes)
+
+
+def test_leaks_are_stored_as_digests_and_restored_on_resume(conn):
+    run_id = f"leaks-{time.time_ns()}"
+    config = a_config()
+    phone = "021 555 0199"
+    runstate.start(conn, run_id, config)
+    with pytest.raises(ValueError, match="exists"):
+        runstate.start(conn, run_id, config)
+    done = agent.LineResult(score.Decision("A-L0001", "escalate", rationale="unsure"), steps=1)
+    runstate.record(conn, run_id, done, {phone})
+    stored = conn.execute("SELECT leaks FROM runstate.run WHERE run_id = %s", [run_id]).fetchone()
+    assert stored[0] == [runstate.digest(phone)]
+    assert phone not in json.dumps(stored[0])
+
+    leaks: set[str] = set()
+    planted = {phone, "someone@example.com"}
+    resumed = evaluate._open_state(
+        conn, run_id, runstate.Durable(config, resume=True), planted, leaks
+    )
+    assert leaks == {phone}
+    assert resumed["A-L0001"].decision == done.decision
+
+
+def test_the_leak_scanner_sees_planted_values_in_requests():
+    model = SimpleNamespace(on_request=None)
+    leaks: set[str] = set()
+    evaluate._leak_scanner(model, {"021 555 0199", "unused"}, leaks, threading.Lock())
+    model.on_request([{"role": "user", "content": "call me on 021 555 0199"}])
+    assert leaks == {"021 555 0199"}
+
+
+def test_refusals_name_what_differs_or_is_missing(conn):
+    config = a_config()
+    assert runstate.differences(config, replace(config, business="B")) == ["business"]
+    with pytest.raises(LookupError, match="no stored run"):
+        runstate.load(conn, "no-such-run")
+    model = SimpleNamespace(spec=llm.MODELS["deepseek-flash"])
+    dataset = synth.generate(synth.SPECS[0])
+    with pytest.raises(ValueError, match="durable state needs the per-line agent"):
+        evaluate.run_once(
+            dataset, model, "x", arm="sandbox", state=runstate.Durable(config), trace_dir=None
+        )
+
+
+def test_cli_run_refuses_to_resume_a_code_arm(tmp_path, conn):
+    base = crashed_base(tmp_path, conn, recording())
+    with pytest.raises(SystemExit, match="--resume works only"):
+        cli.main(["run", "--resume", f"{base}-r0", "--arm", "sandbox", "--mode", "replay"])
+
+
+def test_validity_needs_no_provider_error_and_real_programmatic_calls():
+    clean, failed = {"totals": {"provider_errors": 0}}, {"totals": {"provider_errors": 1}}
+    called = [{"summary": {"statement": {"programmatic_calls": 3}}}]
+    idle = [{"summary": {"statement": {"programmatic_calls": 0}}}]
+    assert evaluate._is_valid("direct", clean, [])
+    assert not evaluate._is_valid("direct", failed, [])
+    assert evaluate._is_valid("ptc", clean, called)
+    assert not evaluate._is_valid("ptc", clean, idle)

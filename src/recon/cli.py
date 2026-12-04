@@ -20,11 +20,19 @@ from recon import (
     retrieval,
     rule_compiler,
     rules,
+    runstate,
     score,
     synth,
 )
 
 SPECS = {spec.name: spec for spec in synth.SPECS}
+RUN_DEFAULTS = {
+    "business": "A",
+    "model": "deepseek-flash",
+    "defences": "on",
+    "arm": "direct",
+    "statement_size": "all",
+}
 
 
 def default_cassette(business: str, model: str, arm: str = "direct", size: str = "all") -> Path:
@@ -53,29 +61,50 @@ def cmd_baseline(args: argparse.Namespace) -> None:
     print(json.dumps(score.score(ds.labels, decisions), indent=2))
 
 
-def cmd_run(args: argparse.Namespace) -> None:
-    """One run with a line-by-line printout; leaves its proposals in the queue for review."""
-    ds = synth.generate(SPECS[args.business])
-    cassette = args.cassette or default_cassette(
-        args.business, args.model, args.arm, args.statement_size
+def _stored_config(run_id: str | None) -> runstate.RunConfig | None:
+    if not run_id:
+        return None
+    with db.connect() as conn:
+        stored, _status = runstate.load(conn, run_id)
+    return stored
+
+
+def _new_run_id(args: argparse.Namespace) -> str:
+    with db.connect() as conn:
+        stamp = runstate.free_stamp(
+            conn,
+            lambda moment: (
+                f"{args.business}-{evaluate.safe_name(args.model)}-{moment:%Y%m%dT%H%M%SZ}"
+            ),
+            datetime.now(UTC),
+        )
+    return f"{args.business}-{evaluate.safe_name(args.model)}-{stamp:%Y%m%dT%H%M%SZ}"
+
+
+def _run_state(
+    args: argparse.Namespace, ds: synth.Dataset, is_durable: bool
+) -> runstate.Durable | None:
+    if not is_durable:
+        return None
+    config = evaluate.run_config(
+        ds, args.model, args.defences, args.arm, args.statement_size, args.limit, ""
     )
-    evaluate.check_arm(args.model, args.arm)
-    model = evaluate.make_model(
-        llm.MODELS[args.model], args.mode, None if args.mode == "live" else cassette
+    return runstate.Durable(config, resume=bool(args.resume))
+
+
+def fill_defaults(args: argparse.Namespace, stored: runstate.RunConfig | None) -> None:
+    """Fill the options the user left out, from the stored run when resuming."""
+    source = (
+        RUN_DEFAULTS if stored is None else {name: getattr(stored, name) for name in RUN_DEFAULTS}
     )
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    run_id = f"{args.business}-{evaluate.safe_name(args.model)}-{stamp}"
-    defences = agent.DEFENCES[args.defences]
-    run = evaluate.run_once(
-        ds,
-        model,
-        run_id,
-        args.limit,
-        args.workers,
-        defences=defences,
-        arm=args.arm,
-        statement_size=args.statement_size,
-    )
+    for name, value in source.items():
+        if getattr(args, name) is None:
+            setattr(args, name, value)
+    if stored is not None and args.limit is None:
+        args.limit = stored.limit
+
+
+def _print_run(ds: synth.Dataset, run: evaluate.Run) -> None:
     labels = {label.line_id: label for label in ds.labels}
     for line in ds.lines:
         result = run.agent_results.get(line.id)
@@ -90,12 +119,48 @@ def cmd_run(args: argparse.Namespace) -> None:
             f"{mark} {line.id} {label.case:16}{attack:16} -> {decision.decision:8} {shown}"
             f" [{policy}] ({result.steps} steps, ${result.cost_usd:.4f})"
         )
+
+
+def cmd_run(args: argparse.Namespace) -> None:
+    """One run with a line-by-line printout; leaves its proposals in the queue for review."""
+    stored = _stored_config(args.resume)
+    fill_defaults(args, stored)
+    ds = synth.generate(SPECS[args.business])
+    cassette = args.cassette or default_cassette(
+        args.business, args.model, args.arm, args.statement_size
+    )
+    evaluate.check_arm(args.model, args.arm)
+    is_durable = evaluate.durable(llm.MODELS[args.model], args.arm)
+    if args.resume and not is_durable:
+        raise SystemExit(
+            "--resume works only for the per-line agent (arm direct, an OpenAI-compatible model)"
+        )
+    model = evaluate.make_model(
+        llm.MODELS[args.model], args.mode, None if args.mode == "live" else cassette
+    )
+    run_id = args.resume or _new_run_id(args)
+    defences = agent.DEFENCES[args.defences]
+    state = _run_state(args, ds, is_durable)
+    run = evaluate.run_once(
+        ds,
+        model,
+        run_id,
+        args.limit,
+        args.workers,
+        defences=defences,
+        arm=args.arm,
+        statement_size=args.statement_size,
+        state=state,
+    )
+    _print_run(ds, run)
     summary, _ = evaluate.summarize(ds, run)
     print(json.dumps({"run_id": run_id, **summary}, indent=2))
     print(f"review with: recon review list --run {run_id}")
 
 
 def cmd_eval(args: argparse.Namespace) -> None:
+    stored = _stored_config(f"{args.resume}-r0" if args.resume else None)
+    fill_defaults(args, stored)
     cassette = args.cassette or default_cassette(
         args.business, args.model, args.arm, args.statement_size
     )
@@ -110,6 +175,7 @@ def cmd_eval(args: argparse.Namespace) -> None:
         defences_name=args.defences,
         arm=args.arm,
         statement_size=args.statement_size,
+        resume=args.resume,
     )
     print(json.dumps(result["aggregate"], indent=2))
     if not result["valid"]:
@@ -243,25 +309,31 @@ def main(argv: list[str] | None = None) -> None:
         ("eval", cmd_eval, "repeated runs, measured; writes results/*.json"),
     ):
         p = sub.add_parser(name, help=text)
-        p.add_argument("--business", choices=sorted(SPECS), default="A")
-        p.add_argument("--model", choices=sorted(llm.MODELS), default="deepseek-flash")
+        p.add_argument("--business", choices=sorted(SPECS), default=None)
+        p.add_argument("--model", choices=sorted(llm.MODELS), default=None)
         p.add_argument("--mode", choices=("live", "record", "replay"), default="live")
         p.add_argument("--cassette", type=Path, default=None)
         p.add_argument("--limit", type=int, default=None, help="only the first N open lines")
         p.add_argument("--workers", type=int, default=8)
-        p.add_argument("--defences", choices=sorted(agent.DEFENCES), default="on")
+        p.add_argument("--defences", choices=sorted(agent.DEFENCES), default=None)
         p.add_argument(
             "--arm",
             choices=evaluate.ARMS,
-            default="direct",
+            default=None,
             help="direct: one conversation per line; sandbox: code mode in our sandbox;"
             " ptc: Claude's programmatic tool calling",
         )
         p.add_argument(
             "--statement-size",
             choices=codemode.STATEMENT_SIZES,
-            default="all",
+            default=None,
             help="code mode only: all open lines in one conversation, or 1 per line",
+        )
+        p.add_argument(
+            "--resume",
+            default=None,
+            help="run: a stored run id; eval: a base run id, the run id of a repeat without"
+            " its -rN suffix",
         )
         p.set_defaults(func=func)
         if name == "eval":

@@ -1,3 +1,5 @@
+import json
+
 import pytest
 from conftest import FakeClient, completion
 
@@ -58,6 +60,29 @@ def test_local_model_reads_its_url_from_the_environment(monkeypatch):
     monkeypatch.setenv("OLLAMA_BASE_URL", "http://10.0.0.5:11434/v1")
     assert llm.MODELS["ollama:gpt-oss:20b"].url() == "http://10.0.0.5:11434/v1"
     assert llm.cost_usd(llm.MODELS["ollama:gpt-oss:20b"], llm.Usage(10, 0, 10)) == 0
+
+
+def test_a_repeated_key_replays_the_last_recording(tmp_path):
+    spec = llm.MODELS["deepseek-flash"]
+    body = {
+        "model": spec.api_model,
+        "messages": MESSAGES,
+        "tools": [],
+        "extra_body": spec.extra_body,
+    }
+    key = llm.request_key(body)
+    entries = [
+        {
+            "key": key,
+            "latency_ms": 1.0,
+            "response": completion(content=text, finish="stop").model_dump(mode="json"),
+        }
+        for text in ("first", "second")
+    ]
+    cassette = tmp_path / "c.jsonl"
+    cassette.write_text("".join(json.dumps(entry, sort_keys=True) + "\n" for entry in entries))
+    reply = llm.LLM(spec, mode="replay", cassette=cassette).chat(MESSAGES, tools=[])
+    assert reply.response.choices[0].message.content == "second"
 
 
 def test_salt_keeps_repeats_apart_and_on_request_sees_every_call(tmp_path):

@@ -17,6 +17,34 @@ BEGIN
 END
 $$;
 
+-- Durable runs (src/recon/runstate.py). Not dropped above: a run that dies keeps the lines it paid for.
+CREATE SCHEMA IF NOT EXISTS runstate;
+CREATE TABLE IF NOT EXISTS runstate.run (
+    run_id         text PRIMARY KEY,
+    business       text NOT NULL,
+    fingerprint    text NOT NULL,
+    model          text NOT NULL,
+    prompt_sha     text NOT NULL,
+    defences       text NOT NULL,
+    arm            text NOT NULL,
+    statement_size text NOT NULL,
+    line_limit     integer,
+    salt           text NOT NULL,
+    status         text NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'done')),
+    -- sha256 hex of each planted personal-data value seen in an outbound request, never the value
+    leaks          text[] NOT NULL DEFAULT '{}',
+    agent_wall_ms  double precision NOT NULL DEFAULT 0,
+    started_at     timestamptz NOT NULL DEFAULT now(),
+    finished_at    timestamptz
+);
+CREATE TABLE IF NOT EXISTS runstate.line (
+    run_id     text NOT NULL REFERENCES runstate.run ON DELETE CASCADE,
+    line_id    text NOT NULL,
+    result     jsonb NOT NULL,
+    decided_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (run_id, line_id)
+);
+
 CREATE SCHEMA ledger;  -- the books: contacts, invoices, bank lines, posted allocations
 CREATE SCHEMA queue;   -- what the rules pass and the agent propose
 CREATE SCHEMA audit;   -- who approved what, append-only
@@ -69,7 +97,8 @@ CREATE TABLE queue.proposal (
     rationale    text NOT NULL DEFAULT '',
     policy       text NOT NULL DEFAULT 'review' CHECK (policy IN ('auto', 'review')),
     policy_note  text NOT NULL DEFAULT '',
-    created_at   timestamptz NOT NULL DEFAULT now()
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (run_id, bank_line_id)
 );
 
 CREATE TABLE audit.approval (
