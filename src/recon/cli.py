@@ -45,6 +45,13 @@ def cmd_synth(args: argparse.Namespace) -> None:
         ds = synth.generate(spec)
         path = synth.write(ds, args.out)
         print(f"{path}: {len(ds.lines)} lines, {len(ds.invoices)} invoices")
+    memory = synth.generate_memory()
+    path = synth.write(memory, args.out)
+    periods = ", ".join(
+        f"{period.name} {len(dataset.lines)} lines"
+        for period, dataset in zip(synth.MEMORY_SPEC.periods, memory.periods, strict=True)
+    )
+    print(f"{path}: {periods}")
 
 
 def cmd_load(args: argparse.Namespace) -> None:
