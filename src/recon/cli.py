@@ -362,11 +362,13 @@ def _print_pending(conn, run_id: str) -> None:
 def _review_outcome(conn, args: argparse.Namespace) -> str | None:
     if args.action == "resolve":
         invoice_ids = [part.strip() for part in args.invoices.split(",") if part.strip()]
+        outcome = db.resolve(conn, args.proposal, invoice_ids, args.note, getpass.getuser())
         print(f"proposal {args.proposal} resolved")
-        return db.resolve(conn, args.proposal, invoice_ids, args.note, getpass.getuser())
+        return outcome
     approve = args.action == "approve"
+    outcome = db.review(conn, args.proposal, approve, args.note, getpass.getuser())
     print(f"proposal {args.proposal} {'approved' if approve else 'rejected'}")
-    return db.review(conn, args.proposal, approve, args.note, getpass.getuser())
+    return outcome
 
 
 def cmd_review(args: argparse.Namespace) -> None:

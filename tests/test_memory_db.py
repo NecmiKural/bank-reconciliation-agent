@@ -527,6 +527,18 @@ def test_cli_review_resolve_end_to_end(conn, ds, scopes, capsys):
     assert len(memory.rows(conn, "A", scope.scope)) == 1
 
 
+def test_cli_review_prints_nothing_for_a_refused_decision(conn, ds, scopes, capsys):
+    scopes("cli-refused")
+    db.queue(conn, "m1", [(Decision(ds.lines[0].id, "escalate"), Verdict(False, "review"))])
+    (pid,) = conn.execute("SELECT id FROM queue.proposal WHERE run_id = 'm1'").fetchone()
+    with pytest.raises(ValueError, match="no such invoice"):
+        cli.main(["review", "resolve", str(pid), "--invoices", "NO-SUCH-INVOICE"])
+    with pytest.raises(ValueError, match="nothing to post"):
+        cli.main(["review", "approve", str(pid)])
+    assert capsys.readouterr().out == ""
+    assert count(conn, "audit.approval") == 0
+
+
 def test_resolve_counts_what_a_part_paid_invoice_still_owes(conn, ds, scopes):
     """An invoice already part paid owes only its balance; a larger line is an overpayment."""
     scope = scopes("resolve-balance")
