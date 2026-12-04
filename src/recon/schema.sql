@@ -45,6 +45,22 @@ CREATE TABLE IF NOT EXISTS runstate.line (
     PRIMARY KEY (run_id, line_id)
 );
 
+-- Reviewer memory (src/recon/memory.py). Not dropped above: what reviewers confirmed outlives a load.
+-- NOTE: CREATE TABLE IF NOT EXISTS keeps an older table as it is; a change to these persistent
+-- tables needs a migration, which this project does not have yet.
+CREATE SCHEMA IF NOT EXISTS memory;
+CREATE TABLE IF NOT EXISTS memory.payer (
+    id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    business    text NOT NULL,
+    scope       text NOT NULL,   -- separates repeats and arms of an experiment; a deployment uses one
+    payee       text NOT NULL,   -- synth.payee_descriptor of ledger.bank_line.payee, computed in code
+    contact_id  text NOT NULL,   -- of the matched invoices, read from ledger.invoice
+    approvals   integer NOT NULL CHECK (approvals >= 0),
+    status      text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+    provenance  jsonb NOT NULL,  -- one entry per approval, resolve or revocation
+    UNIQUE (business, scope, payee, contact_id)
+);
+
 CREATE SCHEMA ledger;  -- the books: contacts, invoices, bank lines, posted allocations
 CREATE SCHEMA queue;   -- what the rules pass and the agent propose
 CREATE SCHEMA audit;   -- who approved what, append-only
@@ -97,16 +113,21 @@ CREATE TABLE queue.proposal (
     rationale    text NOT NULL DEFAULT '',
     policy       text NOT NULL DEFAULT 'review' CHECK (policy IN ('auto', 'review')),
     policy_note  text NOT NULL DEFAULT '',
+    memory_business text,  -- the memory an approval of this proposal teaches; NULL with
+    memory_scope    text,  -- memory_business when the run had memory off
+    memory_row   bigint,   -- the memory row the payer agreement relied on, if any
     created_at   timestamptz NOT NULL DEFAULT now(),
+    CHECK ((memory_business IS NULL) = (memory_scope IS NULL)),
     UNIQUE (run_id, bank_line_id)
 );
 
 CREATE TABLE audit.approval (
     id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     proposal_id bigint NOT NULL REFERENCES queue.proposal,
-    decision    text NOT NULL CHECK (decision IN ('approved', 'rejected', 'auto_approved')),
+    decision    text NOT NULL CHECK (decision IN ('approved', 'rejected', 'auto_approved', 'resolved')),
     actor       text NOT NULL DEFAULT current_user,
     note        text NOT NULL DEFAULT '',
+    invoice_ids text[] NOT NULL DEFAULT '{}',  -- the invoices a reviewer named to resolve an escalation
     at          timestamptz NOT NULL DEFAULT now()
 );
 
@@ -143,3 +164,10 @@ GRANT SELECT ON ALL TABLES IN SCHEMA ledger, queue TO recon_reviewer;
 GRANT INSERT ON ledger.allocation TO recon_reviewer;
 GRANT UPDATE (status) ON ledger.invoice TO recon_reviewer;
 GRANT SELECT, INSERT ON audit.approval TO recon_reviewer;
+
+-- Reviewer memory: the agent reads it, only the reviewer writes it, and nobody but the
+-- owner deletes a row (clearing is an explicit command).
+REVOKE ALL ON memory.payer FROM recon_agent, recon_reviewer;
+GRANT USAGE ON SCHEMA memory TO recon_agent, recon_reviewer;
+GRANT SELECT ON memory.payer TO recon_agent;
+GRANT SELECT, INSERT, UPDATE ON memory.payer TO recon_reviewer;

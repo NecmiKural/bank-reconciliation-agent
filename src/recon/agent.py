@@ -118,6 +118,7 @@ def finalize(decision: Decision, source: str, defences: Defences) -> Decision:
         decision.rule,
         source=source,
         rationale=redact(decision.rationale) if defences.redact else decision.rationale,
+        memory=decision.memory,
     )
 
 

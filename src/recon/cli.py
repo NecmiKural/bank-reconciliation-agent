@@ -16,6 +16,7 @@ from recon import (
     evaluate,
     export,
     llm,
+    memory,
     report,
     retrieval,
     rule_compiler,
@@ -279,20 +280,52 @@ def printable(text: str) -> str:
     return "".join(ch for ch in text if ch.isprintable())
 
 
+def _print_pending(conn, run_id: str) -> None:
+    for pid, line_id, cents, payee, decision, ids, note, why in db.pending(conn, run_id):
+        target = ",".join(ids) or "-"
+        print(f"#{pid} {line_id} {cents / 100:>10,.2f} {printable(payee):20} {decision:8} {target}")
+        print(f"     policy: {note}; agent: {printable(why)[:100]}")
+
+
+def _review_outcome(conn, args: argparse.Namespace) -> str | None:
+    if args.action == "resolve":
+        invoice_ids = [part.strip() for part in args.invoices.split(",") if part.strip()]
+        print(f"proposal {args.proposal} resolved")
+        return db.resolve(conn, args.proposal, invoice_ids, args.note, getpass.getuser())
+    approve = args.action == "approve"
+    print(f"proposal {args.proposal} {'approved' if approve else 'rejected'}")
+    return db.review(conn, args.proposal, approve, args.note, getpass.getuser())
+
+
 def cmd_review(args: argparse.Namespace) -> None:
     with db.connect() as conn:
         if args.action == "list":
-            for pid, line_id, cents, payee, decision, ids, note, why in db.pending(conn, args.run):
-                target = ",".join(ids) or "-"
+            _print_pending(conn, args.run)
+            return
+        outcome = _review_outcome(conn, args)
+        if outcome:
+            print(f"memory: {outcome}")
+
+
+def cmd_memory(args: argparse.Namespace) -> None:
+    with db.connect() as conn:
+        if args.action == "list":
+            for row in memory.rows(conn, args.business, args.scope):
                 print(
-                    f"#{pid} {line_id} {cents / 100:>10,.2f} {printable(payee):20}"
-                    f" {decision:8} {target}"
+                    f"#{row.id} {row.business:2} {row.scope:20} {printable(row.payee):20}"
+                    f" {row.contact_id:8} {row.approvals:3} {row.status:8}"
+                    f" {len(row.provenance):3}"
                 )
-                print(f"     policy: {note}; agent: {printable(why)[:100]}")
+        elif args.action == "revoke":
+            memory.revoke(conn, args.row_id, getpass.getuser(), args.note)
+            print(f"memory row {args.row_id} revoked")
         else:
-            approve = args.action == "approve"
-            db.review(conn, args.proposal, approve, args.note, getpass.getuser())
-            print(f"proposal {args.proposal} {'approved' if approve else 'rejected'}")
+            if args.scope is None and not args.all:
+                raise SystemExit("clear needs --scope, or --all for every scope of the business")
+            if args.scope is not None and args.all:
+                raise SystemExit("clear takes --scope or --all, not both")
+            removed = memory.clear(conn, args.business, args.scope)
+            print(f"cleared {removed} memory rows")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -401,7 +434,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--check", action="store_true", help="fail if a committed file is stale")
     p.set_defaults(func=cmd_export)
 
-    p = sub.add_parser("review", help="list, approve or reject proposals as the reviewer")
+    p = sub.add_parser("review", help="list, approve, reject or resolve proposals as the reviewer")
     actions = p.add_subparsers(dest="action", required=True)
     a = actions.add_parser("list", help="proposals of a run that wait for a human")
     a.add_argument("--run", required=True)
@@ -409,7 +442,25 @@ def main(argv: list[str] | None = None) -> None:
         a = actions.add_parser(action, help=f"{action} one proposal, with an audit row")
         a.add_argument("proposal", type=int)
         a.add_argument("--note", default="")
+    a = actions.add_parser("resolve", help="settle an escalated line by naming its invoices")
+    a.add_argument("proposal", type=int)
+    a.add_argument("--invoices", required=True, help="comma separated invoice ids")
+    a.add_argument("--note", default="")
     p.set_defaults(func=cmd_review)
+
+    p = sub.add_parser("memory", help="list, revoke or clear reviewer memory")
+    actions = p.add_subparsers(dest="action", required=True)
+    a = actions.add_parser("list", help="memory rows, optionally of one business and scope")
+    a.add_argument("--business", default=None)
+    a.add_argument("--scope", default=None)
+    a = actions.add_parser("revoke", help="revoke one memory row by hand")
+    a.add_argument("row_id", type=int)
+    a.add_argument("--note", default="")
+    a = actions.add_parser("clear", help="delete the memory rows of a business")
+    a.add_argument("--business", required=True)
+    a.add_argument("--scope", default=None)
+    a.add_argument("--all", action="store_true", help="every scope of the business")
+    p.set_defaults(func=cmd_memory)
 
     args = parser.parse_args(argv)
     args.func(args)
