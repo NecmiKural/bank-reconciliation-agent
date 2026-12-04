@@ -97,3 +97,15 @@ Notable mistakes a coding agent made in this repository, and how they were caugh
 - **Proposed:** the sandbox read each protocol line with `json.loads` and treated a `ValueError` as a protocol violation. A line of deeply nested brackets, well inside the 64 KiB line cap, makes `json.loads` raise `RecursionError`, which is not a `ValueError`, so model code that wrote one to the protocol pipe crashed `Sandbox.run` instead of ending the cell. The container was still removed. The per-line tool arguments and `run_python`'s arguments had the same gap.
 - **How it was caught:** while the sandbox was extracted into the separate `mcp-code-mode` package, a test there wrote such a line to the pipe.
 - **What changed:** all three parsers treat `RecursionError` like malformed JSON, and a test for each sends nesting too deep to parse. No recorded run contained such a line, so no result changes.
+
+## 2026-12-04: a resumed run wrote its trace twice
+
+- **Proposed:** `recon eval --resume` rebuilt every finished line's result from the run state and wrote the trace of the whole run again. The trace file of the interrupted run was still there, and the tracer appends, so every line finished before the crash appeared twice in it.
+- **How it was caught:** reviewing the resume change before its commit, by asking what happens to each file a run writes when the run is started a second time.
+- **What changed:** a resumed run removes its old trace file before writing the full trace again. A test resumes a finished run and counts the trace rows.
+
+## 2026-12-04: the overpayment check of a resolve counted a part payment the wrong way
+
+- **Proposed:** the brief for the reviewer resolve said to refuse a line larger than the invoice "net of what it already holds", and the code refused a line only when `amount < line - before`, which adds the earlier part payment to the invoice instead of taking it off. On an invoice already part paid, a reviewer could post a line larger than what the invoice still owed. Every resolve test used an invoice with nothing allocated, so they all passed, and mutation testing reported the swapped sign as an equivalent mutant.
+- **How it was caught:** reading the posting code in review, because an equivalent mutant on a money check is a claim worth checking by hand.
+- **What changed:** the check refuses a line larger than `amount - before`. A test part pays an invoice first, then resolves one line a cent over the balance (refused) and one line equal to it (posted, invoice paid). No recorded run used resolve.
