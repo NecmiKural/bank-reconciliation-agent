@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from recon import report
+from recon import memory_eval, report, synth
 from recon.score import Decision
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -107,3 +107,84 @@ def test_a_code_mode_cell_whose_rules_pass_differs_is_refused():
     code["runs"][0]["decisions_rules"] = {"A-L0001": "escalate"}
     with pytest.raises(ValueError, match="rules pass"):
         report.code_mode_table([direct, code])
+
+
+@pytest.fixture(scope="module")
+def memory_dataset():
+    return synth.generate_memory()
+
+
+@pytest.fixture(scope="module")
+def memory_fingerprint(memory_dataset):
+    return memory_eval.fingerprint(memory_dataset)
+
+
+def memory_result(arm: str, fingerprint: str = "0000000000000000", **overrides):
+    """A minimal memory results file for one arm, before any overrides."""
+    result = {
+        "memory": {
+            "business": "C",
+            "arm": arm,
+            "fingerprint": fingerprint,
+            "periods": ["P1", "P2", "P3"],
+            "reviewer": "perfect",
+        },
+        "model": "deepseek-flash",
+        "mode": "record",
+        "limit": None,
+        "valid": True,
+        "commit": "abc1234",
+        "prompt_sha": "p",
+        "generated_at": "2026-12-04T01:00:00+00:00",
+        "runs": [],
+    }
+    result.update(overrides)
+    return result
+
+
+def test_memory_arms_on_the_same_data_pass(memory_dataset, memory_fingerprint):
+    arms = {
+        "off": memory_result("off", fingerprint=memory_fingerprint),
+        "on": memory_result("on", fingerprint=memory_fingerprint),
+    }
+    report.check_memory_arms(arms, memory_dataset)
+
+
+@pytest.mark.parametrize(
+    ("override", "match"),
+    [
+        ({"memory": {"fingerprint": "1111111111111111"}}, "fingerprint"),
+        ({"commit": "def5678"}, "commit"),
+        ({"model": "other-model"}, "model"),
+        ({"prompt_sha": "q"}, "prompt hash"),
+    ],
+)
+def test_memory_arms_that_differ_are_refused(memory_dataset, memory_fingerprint, override, match):
+    other = memory_result("on", fingerprint=memory_fingerprint)
+    for key, value in override.items():
+        if key == "memory":
+            other["memory"].update(value)
+        else:
+            other[key] = value
+    arms = {"off": memory_result("off", fingerprint=memory_fingerprint), "on": other}
+    with pytest.raises(ValueError, match=f"differ in {match}"):
+        report.check_memory_arms(arms, memory_dataset)
+
+
+def test_memory_arms_on_another_ground_truth_are_refused(memory_dataset):
+    arms = {
+        "off": memory_result("off", fingerprint="1111111111111111"),
+        "on": memory_result("on", fingerprint="1111111111111111"),
+    }
+    with pytest.raises(ValueError, match="different ground truth"):
+        report.check_memory_arms(arms, memory_dataset)
+
+
+def test_memory_section_refuses_arms_from_different_commits(tmp_path, memory_fingerprint):
+    for arm, commit in (("off", "abc1234"), ("on", "def5678")):
+        result = memory_result(
+            arm, fingerprint=memory_fingerprint, commit=commit, model=report.PRIMARY_MODEL
+        )
+        memory_eval.write(result, tmp_path)
+    with pytest.raises(ValueError, match="commit"):
+        report.memory_section(tmp_path)

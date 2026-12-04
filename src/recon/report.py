@@ -689,6 +689,36 @@ def memory_table(results_by_arm: dict[str, dict]) -> list[str]:
     return out
 
 
+def _arm_field(result: dict, key: str) -> str:
+    """One memory arm's value for a field; the fingerprint lives under memory."""
+    return result["memory"]["fingerprint"] if key == "fingerprint" else result[key]
+
+
+def _refuse_differing_arms(results_by_arm: dict[str, dict], key: str, label: str) -> None:
+    pairs = sorted((arm, str(_arm_field(result, key))) for arm, result in results_by_arm.items())
+    if len({value for _, value in pairs}) > 1:
+        raise ValueError(
+            f"the memory arms differ in {label}: "
+            + ", ".join(f"{arm} {value}" for arm, value in pairs)
+        )
+
+
+def check_memory_arms(results_by_arm: dict[str, dict], memory_dataset: synth.MemoryDataset) -> None:
+    """Refuse memory arms made on another ground truth, commit, model or prompt."""
+    from recon.memory_eval import fingerprint
+
+    for key, label in (
+        ("fingerprint", "fingerprint"),
+        ("commit", "commit"),
+        ("model", "model"),
+        ("prompt_sha", "prompt hash"),
+    ):
+        _refuse_differing_arms(results_by_arm, key, label)
+    shared = {result["memory"]["fingerprint"] for result in results_by_arm.values()}
+    if shared and shared != {fingerprint(memory_dataset)}:
+        raise ValueError("C: memory results were made on different ground truth")
+
+
 def memory_section(results_dir: Path) -> list[str]:
     """The reviewer-memory tables, empty until a memory results file exists."""
     # imported here, like hypotheses in code_mode_section, so loading the report for the
@@ -700,6 +730,8 @@ def memory_section(results_dir: Path) -> list[str]:
     if not latest:
         return []
     ordered = {arm: latest[arm] for arm in ARMS if arm in latest}
+    memory_dataset = synth.generate_memory()
+    check_memory_arms(ordered, memory_dataset)
     sources = ", ".join(
         f"`results/{file_name(r)}` (commit `{r['commit']}`)" for r in ordered.values()
     )
@@ -719,7 +751,7 @@ def memory_section(results_dir: Path) -> list[str]:
         f"{text} Sources: {sources}.",
         "",
         *memory_table(ordered),
-        *memory_hypotheses.section({arm: latest.get(arm) for arm in ARMS}, synth.generate_memory()),
+        *memory_hypotheses.section({arm: latest.get(arm) for arm in ARMS}, memory_dataset),
     ]
 
 

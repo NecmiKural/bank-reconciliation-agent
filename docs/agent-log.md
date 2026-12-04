@@ -145,3 +145,9 @@ Notable mistakes a coding agent made in this repository, and how they were caugh
 - **Proposed:** `memory_hypotheses._group` took the largest row count of any repeat but summed opportunities, wrong proposals, wrong auto-approvals and wrong proposals after revocation over every repeat, so at three repeats a per-row rate read from the table was three times too high.
 - **How it was caught:** review of PR 2, reading each column of the H5 table back to the loop that fills it.
 - **What changed:** rows are counted as instances over repeats, like every other column, and the table's heading says each column is a total over the arm's repeats. A test doubles one repeat and checks that every column doubles. No recorded run exists.
+
+## 2026-12-04: the memory report did not check its ground truth
+
+- **Proposed:** `report.memory_section` regenerated business C and read recorded line ids and payees against it, but never compared the results file's `memory.fingerprint` with the regenerated data, and it picked the latest file of each arm on its own, so arms from different commits, models or prompts could be compared in one table.
+- **How it was caught:** review of PR 2, comparing the memory section with `report.dataset_for`, which refuses a fingerprint that differs.
+- **What changed:** the report refuses memory arms that differ in fingerprint, commit, model or prompt hash, and arms whose shared fingerprint is not the regenerated C. A test covers each refusal, one of them through `memory_section` itself. No recorded run exists.
