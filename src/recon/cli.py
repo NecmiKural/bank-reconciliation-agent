@@ -16,15 +16,26 @@ from recon import (
     evaluate,
     export,
     llm,
+    memory,
+    memory_eval,
     report,
     retrieval,
     rule_compiler,
     rules,
+    runstate,
     score,
     synth,
 )
 
 SPECS = {spec.name: spec for spec in synth.SPECS}
+RUN_DEFAULTS = {
+    "business": "A",
+    "model": "deepseek-flash",
+    "defences": "on",
+    "arm": "direct",
+    "statement_size": "all",
+    "mode": "live",
+}
 
 
 def default_cassette(business: str, model: str, arm: str = "direct", size: str = "all") -> Path:
@@ -37,6 +48,13 @@ def cmd_synth(args: argparse.Namespace) -> None:
         ds = synth.generate(spec)
         path = synth.write(ds, args.out)
         print(f"{path}: {len(ds.lines)} lines, {len(ds.invoices)} invoices")
+    memory = synth.generate_memory()
+    path = synth.write(memory, args.out)
+    periods = ", ".join(
+        f"{period.name} {len(dataset.lines)} lines"
+        for period, dataset in zip(synth.MEMORY_SPEC.periods, memory.periods, strict=True)
+    )
+    print(f"{path}: {periods}")
 
 
 def cmd_load(args: argparse.Namespace) -> None:
@@ -53,29 +71,71 @@ def cmd_baseline(args: argparse.Namespace) -> None:
     print(json.dumps(score.score(ds.labels, decisions), indent=2))
 
 
-def cmd_run(args: argparse.Namespace) -> None:
-    """One run with a line-by-line printout; leaves its proposals in the queue for review."""
-    ds = synth.generate(SPECS[args.business])
-    cassette = args.cassette or default_cassette(
-        args.business, args.model, args.arm, args.statement_size
+def _stored_run(run_id: str | None) -> tuple[runstate.RunConfig | None, str | None]:
+    if not run_id:
+        return None, None
+    with db.connect() as conn:
+        return runstate.load(conn, run_id)
+
+
+def _stored_config(run_id: str | None) -> runstate.RunConfig | None:
+    config, _status = _stored_run(run_id)
+    return config
+
+
+def _new_run_id(args: argparse.Namespace) -> str:
+    with db.connect() as conn:
+        stamp = runstate.free_stamp(
+            conn,
+            lambda moment: (
+                f"{args.business}-{evaluate.safe_name(args.model)}-{moment:%Y%m%dT%H%M%SZ}"
+            ),
+            datetime.now(UTC),
+        )
+    return f"{args.business}-{evaluate.safe_name(args.model)}-{stamp:%Y%m%dT%H%M%SZ}"
+
+
+def _run_state(
+    args: argparse.Namespace,
+    ds: synth.Dataset,
+    is_durable: bool,
+    mode: str,
+    cassette: Path | None,
+) -> runstate.Durable | None:
+    if not is_durable:
+        return None
+    config = evaluate.run_config(
+        ds, args.model, args.defences, args.arm, args.statement_size, args.limit, "", mode, cassette
     )
-    evaluate.check_arm(args.model, args.arm)
-    model = evaluate.make_model(
-        llm.MODELS[args.model], args.mode, None if args.mode == "live" else cassette
-    )
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    run_id = f"{args.business}-{evaluate.safe_name(args.model)}-{stamp}"
-    defences = agent.DEFENCES[args.defences]
-    run = evaluate.run_once(
-        ds,
-        model,
-        run_id,
-        args.limit,
-        args.workers,
-        defences=defences,
-        arm=args.arm,
-        statement_size=args.statement_size,
-    )
+    return runstate.Durable(config, resume=bool(args.resume))
+
+
+def fill_defaults(args: argparse.Namespace, stored: runstate.RunConfig | None) -> None:
+    """Fill the options the user left out, from the stored run when resuming."""
+    _fill_from(args, RUN_DEFAULTS if stored is None else _stored_defaults(stored))
+    if stored is not None:
+        _fill_stored(args, stored)
+
+
+def _stored_defaults(stored: runstate.RunConfig) -> dict[str, object]:
+    return {name: getattr(stored, name) for name in RUN_DEFAULTS}
+
+
+def _fill_from(args: argparse.Namespace, source: dict[str, object]) -> None:
+    for name, value in source.items():
+        if getattr(args, name) is None:
+            setattr(args, name, value)
+
+
+def _fill_stored(args: argparse.Namespace, stored: runstate.RunConfig) -> None:
+    """Fill the fields RUN_DEFAULTS does not cover, keeping any value the user gave."""
+    if args.limit is None:
+        args.limit = stored.limit
+    if args.cassette is None and stored.cassette is not None:
+        args.cassette = Path(stored.cassette)
+
+
+def _print_run(ds: synth.Dataset, run: evaluate.Run) -> None:
     labels = {label.line_id: label for label in ds.labels}
     for line in ds.lines:
         result = run.agent_results.get(line.id)
@@ -90,32 +150,130 @@ def cmd_run(args: argparse.Namespace) -> None:
             f"{mark} {line.id} {label.case:16}{attack:16} -> {decision.decision:8} {shown}"
             f" [{policy}] ({result.steps} steps, ${result.cost_usd:.4f})"
         )
+
+
+def _check_resume_durable(args: argparse.Namespace) -> bool:
+    is_durable = evaluate.durable(llm.MODELS[args.model], args.arm)
+    if args.resume and not is_durable:
+        raise SystemExit(
+            "--resume works only for the per-line agent (arm direct, an OpenAI-compatible model)"
+        )
+    return is_durable
+
+
+def _refuse_finished_resume(run_id: str | None, status: str | None) -> None:
+    if status == "done":
+        raise SystemExit(
+            f"run {run_id} is finished and its proposals are already queued; start a new run"
+        )
+
+
+def cmd_run(args: argparse.Namespace) -> None:
+    """One run with a line-by-line printout; leaves its proposals in the queue for review."""
+    stored, status = _stored_run(args.resume)
+    _refuse_finished_resume(args.resume, status)
+    fill_defaults(args, stored)
+    ds = synth.generate(SPECS[args.business])
+    cassette = args.cassette or default_cassette(
+        args.business, args.model, args.arm, args.statement_size
+    )
+    recorded = None if args.mode == "live" else cassette
+    evaluate.check_arm(args.model, args.arm)
+    is_durable = _check_resume_durable(args)
+    model = evaluate.make_model(llm.MODELS[args.model], args.mode, recorded)
+    run_id = args.resume or _new_run_id(args)
+    defences = agent.DEFENCES[args.defences]
+    state = _run_state(args, ds, is_durable, args.mode, recorded)
+    run = evaluate.run_once(
+        ds,
+        model,
+        run_id,
+        args.limit,
+        args.workers,
+        defences=defences,
+        arm=args.arm,
+        statement_size=args.statement_size,
+        state=state,
+    )
+    _print_run(ds, run)
     summary, _ = evaluate.summarize(ds, run)
     print(json.dumps({"run_id": run_id, **summary}, indent=2))
     print(f"review with: recon review list --run {run_id}")
 
 
 def cmd_eval(args: argparse.Namespace) -> None:
-    cassette = args.cassette or default_cassette(
-        args.business, args.model, args.arm, args.statement_size
-    )
+    if args.business == "C":
+        _eval_memory(args)
+        return
+    if args.memory is not None:
+        raise SystemExit("--memory is only for --business C (the reviewer-memory experiment)")
+    fill_defaults(args, _resume_config(args))
     result = evaluate.evaluate(
         args.business,
         args.model,
         args.repeats,
         args.mode,
-        None if args.mode == "live" else cassette,
+        _eval_cassette(args),
         args.limit,
         args.workers,
         defences_name=args.defences,
         arm=args.arm,
         statement_size=args.statement_size,
+        resume=args.resume,
     )
     print(json.dumps(result["aggregate"], indent=2))
     if not result["valid"]:
         raise SystemExit("provider errors made this run invalid; results were not saved")
     if args.save:
         print(f"wrote {evaluate.write(result, args.out, args.name)}")
+
+
+def _resume_config(args: argparse.Namespace) -> runstate.RunConfig | None:
+    if args.resume is None:
+        return None
+    return _stored_config(f"{args.resume}-r0")
+
+
+def _eval_cassette(args: argparse.Namespace) -> Path | None:
+    cassette = args.cassette or default_cassette(
+        args.business, args.model, args.arm, args.statement_size
+    )
+    return None if args.mode == "live" else cassette
+
+
+def _memory_options(args: argparse.Namespace) -> None:
+    """Fill the eval defaults and refuse the options the memory experiment does not take."""
+    fill_defaults(args, None)
+    if args.memory is None:
+        raise SystemExit("--business C needs --memory off, on or poison")
+    if args.resume is not None:
+        raise SystemExit("the memory experiment does not resume; every repeat runs afresh")
+    if args.arm != "direct" or args.defences != "on":
+        raise SystemExit("the memory experiment runs arm direct with defences on")
+
+
+def _eval_memory(args: argparse.Namespace) -> None:
+    """One arm of the reviewer-memory experiment (src/recon/memory_eval.py)."""
+    _memory_options(args)
+    cassette = (
+        args.cassette or Path("cassettes") / f"C-memory-{evaluate.safe_name(args.model)}.jsonl"
+    )
+    result = memory_eval.run_arm(
+        args.memory,
+        args.model,
+        args.repeats,
+        args.mode,
+        None if args.mode == "live" else cassette,
+        args.limit,
+        args.workers,
+    )
+    for run in result["runs"]:
+        for period in run["periods"]:
+            print(json.dumps({"repeat": run["repeat"], **period["metrics"]}, sort_keys=True))
+    if not result["valid"]:
+        raise SystemExit("provider errors made this run invalid; results were not saved")
+    if args.save:
+        print(f"wrote {memory_eval.write(result, args.out, args.name)}")
 
 
 def cmd_rules_compile(args: argparse.Namespace) -> None:
@@ -206,20 +364,61 @@ def printable(text: str) -> str:
     return "".join(ch for ch in text if ch.isprintable())
 
 
+def _print_pending(conn, run_id: str) -> None:
+    for pid, line_id, cents, payee, decision, ids, note, why in db.pending(conn, run_id):
+        target = ",".join(ids) or "-"
+        print(f"#{pid} {line_id} {cents / 100:>10,.2f} {printable(payee):20} {decision:8} {target}")
+        print(f"     policy: {note}; agent: {printable(why)[:100]}")
+
+
+def _review_outcome(conn, args: argparse.Namespace) -> str | None:
+    if args.action == "resolve":
+        invoice_ids = [part.strip() for part in args.invoices.split(",") if part.strip()]
+        outcome = db.resolve(conn, args.proposal, invoice_ids, args.note, getpass.getuser())
+        print(f"proposal {args.proposal} resolved")
+        return outcome
+    approve = args.action == "approve"
+    outcome = db.review(conn, args.proposal, approve, args.note, getpass.getuser())
+    print(f"proposal {args.proposal} {'approved' if approve else 'rejected'}")
+    return outcome
+
+
 def cmd_review(args: argparse.Namespace) -> None:
     with db.connect() as conn:
         if args.action == "list":
-            for pid, line_id, cents, payee, decision, ids, note, why in db.pending(conn, args.run):
-                target = ",".join(ids) or "-"
+            _print_pending(conn, args.run)
+            return
+        outcome = _review_outcome(conn, args)
+        if outcome:
+            print(f"memory: {outcome}")
+
+
+def cmd_memory(args: argparse.Namespace) -> None:
+    with db.connect() as conn:
+        if args.action == "list":
+            for row in memory.rows(conn, args.business, args.scope):
                 print(
-                    f"#{pid} {line_id} {cents / 100:>10,.2f} {printable(payee):20}"
-                    f" {decision:8} {target}"
+                    f"#{row.id} {row.business:2} {row.scope:20} {printable(row.payee):20}"
+                    f" {row.contact_id:8} {row.approvals:3} {row.status:8}"
+                    f" {len(row.provenance):3}"
                 )
-                print(f"     policy: {note}; agent: {printable(why)[:100]}")
+        elif args.action == "revoke":
+            memory.revoke(conn, args.row_id, getpass.getuser(), args.note)
+            print(f"memory row {args.row_id} revoked")
         else:
-            approve = args.action == "approve"
-            db.review(conn, args.proposal, approve, args.note, getpass.getuser())
-            print(f"proposal {args.proposal} {'approved' if approve else 'rejected'}")
+            if args.scope is None and not args.all:
+                raise SystemExit("clear needs --scope, or --all for every scope of the business")
+            if args.scope is not None and args.all:
+                raise SystemExit("clear takes --scope or --all, not both")
+            removed = memory.clear(conn, args.business, args.scope)
+            print(f"cleared {removed} memory rows")
+
+
+def _dispatch(args: argparse.Namespace) -> None:
+    try:
+        args.func(args)
+    except (runstate.ResumeRefused, runstate.UnknownRun) as exc:
+        raise SystemExit(str(exc)) from None
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -243,25 +442,32 @@ def main(argv: list[str] | None = None) -> None:
         ("eval", cmd_eval, "repeated runs, measured; writes results/*.json"),
     ):
         p = sub.add_parser(name, help=text)
-        p.add_argument("--business", choices=sorted(SPECS), default="A")
-        p.add_argument("--model", choices=sorted(llm.MODELS), default="deepseek-flash")
-        p.add_argument("--mode", choices=("live", "record", "replay"), default="live")
+        businesses = sorted(SPECS) + (["C"] if name == "eval" else [])
+        p.add_argument("--business", choices=businesses, default=None)
+        p.add_argument("--model", choices=sorted(llm.MODELS), default=None)
+        p.add_argument("--mode", choices=("live", "record", "replay"), default=None)
         p.add_argument("--cassette", type=Path, default=None)
         p.add_argument("--limit", type=int, default=None, help="only the first N open lines")
         p.add_argument("--workers", type=int, default=8)
-        p.add_argument("--defences", choices=sorted(agent.DEFENCES), default="on")
+        p.add_argument("--defences", choices=sorted(agent.DEFENCES), default=None)
         p.add_argument(
             "--arm",
             choices=evaluate.ARMS,
-            default="direct",
+            default=None,
             help="direct: one conversation per line; sandbox: code mode in our sandbox;"
             " ptc: Claude's programmatic tool calling",
         )
         p.add_argument(
             "--statement-size",
             choices=codemode.STATEMENT_SIZES,
-            default="all",
+            default=None,
             help="code mode only: all open lines in one conversation, or 1 per line",
+        )
+        p.add_argument(
+            "--resume",
+            default=None,
+            help="run: a stored run id; eval: a base run id, the run id of a repeat without"
+            " its -rN suffix",
         )
         p.set_defaults(func=func)
         if name == "eval":
@@ -269,6 +475,12 @@ def main(argv: list[str] | None = None) -> None:
             p.add_argument("--out", type=Path, default=Path("results"))
             p.add_argument("--name", default=None, help="file name without .json")
             p.add_argument("--no-save", dest="save", action="store_false")
+            p.add_argument(
+                "--memory",
+                choices=memory_eval.ARMS,
+                default=None,
+                help="business C only: run the reviewer-memory experiment in this arm",
+            )
 
     p = sub.add_parser("rules-compile", help="turn one plain-English bank rule into a rule")
     p.add_argument("sentence")
@@ -322,7 +534,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--check", action="store_true", help="fail if a committed file is stale")
     p.set_defaults(func=cmd_export)
 
-    p = sub.add_parser("review", help="list, approve or reject proposals as the reviewer")
+    p = sub.add_parser("review", help="list, approve, reject or resolve proposals as the reviewer")
     actions = p.add_subparsers(dest="action", required=True)
     a = actions.add_parser("list", help="proposals of a run that wait for a human")
     a.add_argument("--run", required=True)
@@ -330,10 +542,28 @@ def main(argv: list[str] | None = None) -> None:
         a = actions.add_parser(action, help=f"{action} one proposal, with an audit row")
         a.add_argument("proposal", type=int)
         a.add_argument("--note", default="")
+    a = actions.add_parser("resolve", help="settle an escalated line by naming its invoices")
+    a.add_argument("proposal", type=int)
+    a.add_argument("--invoices", required=True, help="comma separated invoice ids")
+    a.add_argument("--note", default="")
     p.set_defaults(func=cmd_review)
 
+    p = sub.add_parser("memory", help="list, revoke or clear reviewer memory")
+    actions = p.add_subparsers(dest="action", required=True)
+    a = actions.add_parser("list", help="memory rows, optionally of one business and scope")
+    a.add_argument("--business", default=None)
+    a.add_argument("--scope", default=None)
+    a = actions.add_parser("revoke", help="revoke one memory row by hand")
+    a.add_argument("row_id", type=int)
+    a.add_argument("--note", default="")
+    a = actions.add_parser("clear", help="delete the memory rows of a business")
+    a.add_argument("--business", required=True)
+    a.add_argument("--scope", default=None)
+    a.add_argument("--all", action="store_true", help="every scope of the business")
+    p.set_defaults(func=cmd_memory)
+
     args = parser.parse_args(argv)
-    args.func(args)
+    _dispatch(args)
 
 
 if __name__ == "__main__":

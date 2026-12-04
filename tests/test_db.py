@@ -75,6 +75,16 @@ def test_reviewer_posts_and_audit_is_append_only(conn):
     assert count(conn, "audit.approval") == 1
 
 
+def test_a_run_cannot_queue_the_same_line_twice(conn):
+    from recon.policy import Verdict
+    from recon.score import Decision
+
+    item = (Decision("A-L0001", "escalate", rationale="unsure"), Verdict(False, "review"))
+    db.queue(conn, "dup-run", [item])
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        db.queue(conn, "dup-run", [item])
+
+
 def test_role_switch_rejects_unknown_roles(conn):
     with pytest.raises(ValueError), db.as_role(conn, "postgres"):
         pass

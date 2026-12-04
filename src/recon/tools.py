@@ -17,6 +17,7 @@ from typing import Any
 
 import psycopg
 
+from recon import memory as memory_store
 from recon.db import as_role
 from recon.score import Decision
 from recon.synth import FEE_TOLERANCE_CENTS, BankLine
@@ -47,6 +48,7 @@ class Row:
     amount_cents: int
     issued: date
     payee_similarity: float
+    known: int | None = None
 
 
 Search = Callable[[BankLine, str, str], list[Row]]
@@ -162,8 +164,9 @@ class Toolbox:
     def search_candidates(self, payee: str, invoice_number: str) -> tuple[dict, None]:
         rows = self._search(self.line, payee, invoice_number)
         self.seen.update({r.invoice: r for r in rows})
-        candidates = [
-            {
+        candidates = []
+        for r in rows:
+            candidate = {
                 "invoice": r.invoice,
                 "payee": r.payee,
                 "amount": dollars(r.amount_cents),
@@ -172,8 +175,9 @@ class Toolbox:
                 "relation": relation(r.amount_cents, self.line.amount_cents),
                 "payee_similarity": round(r.payee_similarity, 2),
             }
-            for r in rows
-        ]
+            if r.known is not None:
+                candidate["known_payer"] = True
+            candidates.append(candidate)
         return {"line_amount": dollars(self.line.amount_cents), "candidates": candidates}, None
 
     def _unseen(self, ids: list[str]) -> dict | None:
@@ -198,8 +202,10 @@ class Toolbox:
         ]
         return {"exact_combinations": combos[:10]}, None
 
-    def verify(self, ids: list[str]) -> str | None:
-        """Why the books would not support this match, or None if they would."""
+    def _name_vouches(self, rows: list[Row]) -> bool:
+        return not self.payer_check or any(self.line.reference == r.invoice for r in rows)
+
+    def _shape_problem(self, ids: list[str]) -> str | None:
         if not ids:
             return "name at least one invoice"
         if len(set(ids)) != len(ids):
@@ -208,12 +214,21 @@ class Toolbox:
             return f"a payment can settle at most {MAX_INVOICES_PER_MATCH} invoices"
         if error := self._unseen(ids):
             return error["error"]
+        return None
+
+    def verify(self, ids: list[str]) -> str | None:
+        """Why the books would not support this match, or None if they would."""
+        if problem := self._shape_problem(ids):
+            return problem
         rows = [self.seen[i] for i in ids]
         if len({r.contact_id for r in rows}) > 1:
             return "all invoices in one match must belong to the same payer"
-        in_reference = any(self.line.reference == r.invoice for r in rows)
-        if self.payer_check and rows[0].payee_similarity < PAYER_THRESHOLD and not in_reference:
+        vouched = self._name_vouches(rows) or rows[0].known is not None
+        if not vouched and rows[0].payee_similarity < PAYER_THRESHOLD:
             return "the invoice belongs to a different payer than the one on the bank line"
+        return self._amount_problem(rows, vouched)
+
+    def _amount_problem(self, rows: list[Row], vouched: bool) -> str | None:
         line = self.line.amount_cents
         if line <= 0:
             return "money out cannot settle customer invoices"
@@ -222,17 +237,38 @@ class Toolbox:
             return f"several invoices must add up exactly; they differ by {dollars(difference)}"
         if difference < 0:
             return "the line is larger than the invoice; overpayments go to a human"
+        return self._approximate_problem(rows, difference, vouched)
+
+    def _approximate_problem(self, rows: list[Row], difference: int, vouched: bool) -> str | None:
         weak_name = rows[0].payee_similarity < APPROXIMATE_PAYER_THRESHOLD
-        if difference > 0 and self.payer_check and weak_name and not in_reference:
+        if difference > 0 and not vouched and weak_name:
             return "an amount that is not exact needs a payer whose name clearly matches the line"
         if difference > FEE_TOLERANCE_CENTS and not names(self.line, rows[0].invoice):
             return "a part payment needs remittance text naming the invoice"
         return None
 
+    def memory_of(self, ids: list[str]) -> int | None:
+        """The memory row a verified proposal relies on, or None if its name suffices."""
+        if not ids or any(i not in self.seen for i in ids):
+            return None
+        rows = [self.seen[i] for i in ids]
+        known = rows[0].known
+        if known is None or self._name_vouches(rows):
+            return None
+        difference = sum(r.amount_cents for r in rows) - self.line.amount_cents
+        threshold = PAYER_THRESHOLD if difference == 0 else APPROXIMATE_PAYER_THRESHOLD
+        return known if rows[0].payee_similarity < threshold else None
+
     def propose_match(self, invoice_ids: list[str], rationale: str) -> tuple[dict, Decision | None]:
         if problem := self.verify(invoice_ids):
             return {"error": problem}, None
-        decision = Decision(self.line.id, "match", tuple(invoice_ids), rationale=rationale)
+        decision = Decision(
+            self.line.id,
+            "match",
+            tuple(invoice_ids),
+            rationale=rationale,
+            memory=self.memory_of(invoice_ids),
+        )
         return {"status": "proposed"}, decision
 
     def escalate(self, reason: str) -> tuple[dict, Decision]:
@@ -255,8 +291,32 @@ ORDER BY named DESC, (i.amount_cents = %(amount)s) DESC, score DESC, i.issued DE
 LIMIT %(limit)s
 """
 
+# The same search, plus the active memory row that maps this line's payee to an invoice's
+# contact. The remembered contact's open invoices are returned whatever their amount, and
+# they sort before equally named and equally exact rows.
+MEMORY_SEARCH_SQL = r"""
+SELECT i.id, i.contact_id, c.payee, i.amount_cents, i.issued,
+       similarity(c.payee, %(line_payee)s) AS line_similarity,
+       m.id AS memory_row,
+       (%(digits)s <> '' AND regexp_replace(i.id, '\D', '', 'g') = %(digits)s) AS named,
+       greatest(similarity(c.payee, %(payee)s), similarity(c.payee, %(line_payee)s)) AS score
+FROM ledger.invoice i
+JOIN ledger.contact c ON c.id = i.contact_id
+LEFT JOIN memory.payer m ON m.business = %(business)s AND m.scope = %(scope)s
+  AND m.payee = %(memory_payee)s AND m.contact_id = c.id AND m.status = 'active'
+WHERE i.status = 'open' AND i.issued <= %(posted)s
+  AND (i.amount_cents = %(amount)s
+       OR (%(digits)s <> '' AND regexp_replace(i.id, '\D', '', 'g') = %(digits)s)
+       OR similarity(c.payee, %(payee)s) >= 0.3
+       OR similarity(c.payee, %(line_payee)s) >= 0.3
+       OR m.id IS NOT NULL)
+ORDER BY named DESC, (i.amount_cents = %(amount)s) DESC, (m.id IS NOT NULL) DESC,
+         score DESC, i.issued DESC, i.id
+LIMIT %(limit)s
+"""
 
-def db_search(conn: psycopg.Connection) -> Search:
+
+def db_search(conn: psycopg.Connection, memory: memory_store.Scope | None = None) -> Search:
     """search_candidates backed by Postgres, reading as the agent role."""
 
     def search(line: BankLine, payee: str, invoice_number: str) -> list[Row]:
@@ -268,7 +328,17 @@ def db_search(conn: psycopg.Connection) -> Search:
             "posted": line.posted,
             "limit": SEARCH_LIMIT,
         }
+        sql = SEARCH_SQL
+        width = 6
+        if memory is not None:
+            sql = MEMORY_SEARCH_SQL
+            width = 7
+            params.update(
+                business=memory.business,
+                scope=memory.scope,
+                memory_payee=memory_store.normalize(line.payee),
+            )
         with as_role(conn, "recon_agent"):
-            return [Row(*r[:6]) for r in conn.execute(SEARCH_SQL, params)]
+            return [Row(*r[:width]) for r in conn.execute(sql, params)]
 
     return search

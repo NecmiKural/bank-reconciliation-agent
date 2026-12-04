@@ -113,6 +113,9 @@ class ClaudeLLM:
             for line in cassette.read_text().splitlines():
                 if line.strip():
                     entry = json.loads(line)
+                    # The last entry for a key wins: in record mode a line restarted after a
+                    # crash can record a second response for one key, and replay follows the
+                    # last one, which the resumed run followed.
                     self.recorded[entry["key"]] = entry
         self._client = client
         self.salt = salt

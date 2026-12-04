@@ -24,6 +24,9 @@ class Decision:
     rule: str = ""
     source: str = "rules"
     rationale: str = ""
+    # the memory row the payer agreement relied on, if any; set only by code (rules or
+    # verifier), never by the model
+    memory: int | None = None
 
 
 def wilson(k: int, n: int, z: float = Z95) -> tuple[float, float]:

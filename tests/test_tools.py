@@ -5,6 +5,7 @@ from datetime import date
 
 import pytest
 
+from recon import tools
 from recon.synth import BankLine
 from recon.tools import MAX_COMBINATION_IDS, TOOL_SCHEMAS, Row, Toolbox
 
@@ -51,6 +52,13 @@ def box(amount=50_000, reference="", memo=""):
 
 def call(toolbox, name, **args):
     return toolbox.call(name, json.dumps(args))
+
+
+def propose_known(row, line_payee, payer_check=True):
+    line = BankLine("L1", date(2026, 2, 2), 50_000, line_payee, "", "")
+    toolbox = Toolbox(line, lambda *a: [row], payer_check)
+    call(toolbox, "search_candidates", payee=line_payee, invoice_number="")
+    return call(toolbox, "propose_match", invoice_ids=[row.invoice], rationale="known payer")
 
 
 def test_search_reports_relations_computed_in_code():
@@ -158,3 +166,131 @@ def test_an_approximate_amount_needs_a_clearly_matching_payer():
     call(t, "search_candidates", payee="STEVENS", invoice_number="")
     result, decision = call(t, "propose_match", invoice_ids=["INV-7"], rationale="fee deducted")
     assert decision is None and "clearly matches" in result["error"]
+
+
+def test_search_marks_only_a_remembered_rows_payer_as_known():
+    known = Row("INV-6", "C1", "ACME LTD", 50_000, date(2026, 1, 22), 0.2, 7)
+    other = Row("INV-4", "C2", "OTHER CO", 50_000, date(2026, 1, 15), 0.1)
+    line = BankLine("L1", date(2026, 2, 2), 50_000, "ACME LTD", "", "")
+    t = Toolbox(line, lambda *a: [known, other])
+    result, _ = call(t, "search_candidates", payee="ACME", invoice_number="")
+    by_invoice = {c["invoice"]: c for c in result["candidates"]}
+    assert by_invoice["INV-6"]["known_payer"] is True
+    assert "known_payer" not in by_invoice["INV-4"]
+
+
+@pytest.mark.parametrize(
+    ("amount", "similarity", "known", "payer_check", "outcome"),
+    [
+        pytest.param(50_000, 0.1, 7, True, ("memory", 7), id="known-vouches-for-an-exact-amount"),
+        pytest.param(
+            51_500, 0.1, 7, True, ("memory", 7), id="known-vouches-for-a-fee-deducted-amount"
+        ),
+        pytest.param(50_000, 1.0, 7, True, ("memory", None), id="known-name-clears-the-threshold"),
+        pytest.param(
+            50_000, 0.1, None, True, ("error", "different payer"), id="unknown-low-similarity"
+        ),
+        pytest.param(50_000, 0.4, 7, True, ("memory", None), id="known-moderate-name-exact-amount"),
+        pytest.param(51_500, 0.4, 7, True, ("memory", 7), id="known-moderate-name-fee-amount"),
+        pytest.param(50_000, 0.1, 7, False, ("memory", None), id="known-row-payer-check-off"),
+        pytest.param(60_000, 0.1, 7, True, ("error", "remittance text"), id="known-part-payment"),
+        pytest.param(
+            50_000,
+            tools.PAYER_THRESHOLD,
+            None,
+            True,
+            ("memory", None),
+            id="unknown-at-payer-threshold",
+        ),
+        pytest.param(50_000, 0.4, None, True, ("memory", None), id="unknown-above-payer-threshold"),
+        pytest.param(
+            50_001, 0.4, None, True, ("error", "clearly matches"), id="unknown-one-cent-short"
+        ),
+        pytest.param(
+            50_000,
+            tools.PAYER_THRESHOLD,
+            7,
+            True,
+            ("memory", None),
+            id="known-at-payer-threshold",
+        ),
+        pytest.param(
+            51_500,
+            tools.APPROXIMATE_PAYER_THRESHOLD,
+            7,
+            True,
+            ("memory", None),
+            id="known-at-approximate-payer-threshold",
+        ),
+    ],
+)
+def test_one_row_proposals(amount, similarity, known, payer_check, outcome):
+    base = ("INV-8", "C1", "ACME LTD", amount, date(2026, 1, 22), similarity)
+    row = Row(*base) if known is None else Row(*base, known)
+    result, decision = propose_known(row, "ALIAS PAYEE", payer_check)
+    kind, expected = outcome
+    if kind == "memory":
+        assert decision is not None, result
+        assert decision.invoice_ids == ("INV-8",) and decision.memory == expected
+    else:
+        assert decision is None and expected in result["error"]
+
+
+def test_a_known_row_named_in_the_reference_needs_no_memory():
+    row = Row("INV-8", "C1", "ACME LTD", 50_000, date(2026, 1, 22), 0.1, 7)
+    line = BankLine("L1", date(2026, 2, 2), 50_000, "ALIAS PAYEE", "INV-8", "")
+    toolbox = Toolbox(line, lambda *a: [row])
+    call(toolbox, "search_candidates", payee="ALIAS", invoice_number="")
+    _, decision = call(toolbox, "propose_match", invoice_ids=["INV-8"], rationale="reference")
+    assert decision is not None and decision.memory is None
+
+
+def test_memory_of_ignores_an_empty_list_and_unseen_invoices():
+    t = box()
+    assert t.memory_of([]) is None
+    assert t.memory_of(["INV-UNSEEN"]) is None
+    known = Row("INV-9", "C1", "ACME LTD", 50_000, date(2026, 1, 22), 0.1, 7)
+    t = Toolbox(BankLine("L1", date(2026, 2, 2), 50_000, "ALIAS PAYEE", "", ""), lambda *a: [known])
+    call(t, "search_candidates", payee="ALIAS", invoice_number="")
+    assert t.memory_of(["INV-UNSEEN"]) is None
+    assert t.memory_of(["INV-9"]) == 7
+
+
+def memory_and_named_toolbox(y_amount, reference="INV-2001"):
+    """X's remembered invoice and Y's invoice, on a line whose reference may name Y's."""
+    known = Row("INV-1001", "C1", "ACME LTD", 50_000, date(2026, 1, 22), 0.1, 7)
+    named = Row("INV-2001", "C2", "OTHER CO", y_amount, date(2026, 1, 23), 0.1)
+    line = BankLine("L1", date(2026, 2, 2), 50_000, "ALIAS PAYEE", reference, "")
+    toolbox = Toolbox(line, lambda *a: [known, named])
+    call(toolbox, "search_candidates", payee="ALIAS", invoice_number="")
+    return toolbox
+
+
+def test_memory_vouches_for_x_while_the_reference_names_an_invoice_of_y():
+    # Memory counts as payer agreement, as a clearly matching name does.
+    t = memory_and_named_toolbox(y_amount=50_000, reference="PAY INV-2001")
+    assert len(t.line.reference) == 12
+
+    assert t.verify(["INV-1001"]) is None
+    result, decision = call(t, "propose_match", invoice_ids=["INV-1001"], rationale="known payer")
+    assert decision is not None and decision.memory == 7
+
+    assert "different payer" in t.verify(["INV-2001"])
+    result, decision = call(t, "propose_match", invoice_ids=["INV-2001"], rationale="reference")
+    assert decision is None and "different payer" in result["error"]
+
+
+# A larger Y invoice is a part payment its exact reference vouches for; an equal one is an
+# exact match. Either way only X relies on memory, and Y relies on its exact reference.
+@pytest.mark.parametrize("y_amount", [70_000, 50_000], ids=["amounts_differ", "amounts_match"])
+def test_verify_accepts_x_by_memory_and_y_by_reference(y_amount):
+    t = memory_and_named_toolbox(y_amount=y_amount)
+    assert t.line.reference == "INV-2001"
+
+    assert t.verify(["INV-1001"]) is None
+    _, x = call(t, "propose_match", invoice_ids=["INV-1001"], rationale="known payer")
+    assert x is not None and x.memory == 7
+
+    assert t.verify(["INV-2001"]) is None
+    _, y = call(t, "propose_match", invoice_ids=["INV-2001"], rationale="names the invoice")
+    assert y is not None and y.memory is None

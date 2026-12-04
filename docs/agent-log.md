@@ -97,3 +97,99 @@ Notable mistakes a coding agent made in this repository, and how they were caugh
 - **Proposed:** the sandbox read each protocol line with `json.loads` and treated a `ValueError` as a protocol violation. A line of deeply nested brackets, well inside the 64 KiB line cap, makes `json.loads` raise `RecursionError`, which is not a `ValueError`, so model code that wrote one to the protocol pipe crashed `Sandbox.run` instead of ending the cell. The container was still removed. The per-line tool arguments and `run_python`'s arguments had the same gap.
 - **How it was caught:** while the sandbox was extracted into the separate `mcp-code-mode` package, a test there wrote such a line to the pipe.
 - **What changed:** all three parsers treat `RecursionError` like malformed JSON, and a test for each sends nesting too deep to parse. No recorded run contained such a line, so no result changes.
+
+## 2026-12-04: a resumed run wrote its trace twice
+
+- **Proposed:** `recon eval --resume` rebuilt every finished line's result from the run state and wrote the trace of the whole run again. The trace file of the interrupted run was still there, and the tracer appends, so every line finished before the crash appeared twice in it.
+- **How it was caught:** reviewing the resume change before its commit, by asking what happens to each file a run writes when the run is started a second time.
+- **What changed:** a resumed run removes its old trace file before writing the full trace again. A test resumes a finished run and counts the trace rows.
+
+## 2026-12-04: the overpayment check of a resolve counted a part payment the wrong way
+
+- **Proposed:** the brief for the reviewer resolve said to refuse a line larger than the invoice "net of what it already holds", and the code refused a line only when `amount < line - before`, which adds the earlier part payment to the invoice instead of taking it off. On an invoice already part paid, a reviewer could post a line larger than what the invoice still owed. Every resolve test used an invoice with nothing allocated, so they all passed, and mutation testing reported the swapped sign as an equivalent mutant.
+- **How it was caught:** reading the posting code in review, because an equivalent mutant on a money check is a claim worth checking by hand.
+- **What changed:** the check refuses a line larger than `amount - before`. A test part pays an invoice first, then resolves one line a cent over the balance (refused) and one line equal to it (posted, invoice paid). No recorded run used resolve.
+
+## 2026-12-04: a split resolve paid a part-paid invoice in full
+
+- **Proposed:** `db.resolve` over several invoices reused the approval's split check, which adds up the invoices' face amounts. An invoice already part paid was allocated its full amount again and marked paid, so its allocations came to more than it was ever owed. The single-invoice resolve counted the balance; the split path did not.
+- **How it was caught:** an automated code reviewer on the pull request.
+- **What changed:** a split resolve shares the line by what each invoice still owes and must add up to that exactly. An approved split still posts the face amounts the verifier checked, as it did before resolve existed. A test part pays an invoice, then refuses a line equal to the face amounts and posts one equal to the balances. No recorded run used resolve.
+
+## 2026-12-04: a resumed run could switch from a cassette to the live provider
+
+- **Proposed:** a durable run stored its business, data, model, prompt, defences, arm and limit, but not its mode or cassette, and `--mode` defaulted to `live`. A replay or record run resumed without repeating `--mode` would have sent its missing lines to the live provider and saved them with the cassette answers as one run.
+- **How it was caught:** an automated code reviewer on the pull request.
+- **What changed:** each run stores its mode and cassette; a resume refuses a different mode and takes an omitted `--mode` or `--cassette` from the stored run. Tests resume a replay without `--mode`, which stays on the cassette, and refuse a resume in another mode. No recorded run was resumed.
+
+## 2026-12-04: memory refused personal data only in the raw payee
+
+- **Proposed:** `db.review` and `db.resolve` refused to remember a payee only when `redact` changed the raw bank payee. Memory stores the normalized form (`payee_descriptor`: upper case, punctuation stripped, cut to 20 characters), and a phone number or an account number can come out of that form in a shape the patterns did not test, so the check and the stored value were not the same string.
+- **How it was caught:** the owner's review of the pull request.
+- **What changed:** a payee is refused when `redact` changes the raw payee or its normalized form. The test that refused a local phone number now also refuses an email address, an international phone number, a name followed by a phone number and a name followed by a bank account number.
+
+## 2026-12-04: a rejection trusted the memory columns of the proposal
+
+- **Proposed:** rejecting a proposal revoked the row named in its `memory_row` column. That column, with `memory_business` and `memory_scope`, is inserted by the agent role, so a proposal could name a row of another business, scope, payee or contact and a rejection would revoke it. `_remember` likewise took the business from the proposal, the schema allowed a memory row without a business, and the reviewer role could update every column of `memory.payer`, the verified payee and contact included.
+- **How it was caught:** the owner's review of the pull request.
+- **What changed:** a revocation matches the row's business, scope, the normalized payee of the proposal's bank line and the one contact of its invoices, all read from the ledger, and a proposal made with memory off revokes nothing. A decision refuses a proposal whose memory business differs from its run's stored business; a NOTE marks that a run with no stored row is trusted. The schema requires `memory_business` with `memory_row`. The reviewer role may update only `status`, `approvals` and `provenance`; a test shows an update of `payee` or `contact_id` is refused. Tests cover each column a revocation checks. No recorded run used memory.
+
+## 2026-12-04: `recon review` printed an outcome before the call
+
+- **Proposed:** the review command printed "resolved" or "approved" before calling `db.resolve` or `db.review`, so a refused decision still showed a line saying it went through.
+- **How it was caught:** the owner's review of the pull request.
+- **What changed:** the command prints after the call returns. A test resolves with a refusal and finds no "resolved" line.
+
+## 2026-12-04: a resume kept a provider error as the line's answer
+
+- **Proposed:** the per-line agent stored every finished line, a line that ended in a provider error included. A run with an outage is invalid, but its resume found those lines already stored and never asked the model again, so the resumed run stayed invalid however often it was resumed.
+- **How it was caught:** the owner's review of the pull request.
+- **What changed:** a line that ends in a provider error is not stored. A test fails two lines with a connection error, finds neither stored and the run invalid, then resumes: the model is called once for each of those two lines and for no other, and the run is valid.
+
+## 2026-12-04: a resumed run reported the wall time of its last segment only
+
+- **Proposed:** `runstate.finish` added the segment's wall time to the stored total, but the summary kept the time of the segment that just ran. A resumed run, or a finished repeat summarized again, reported less than its stored agent wall time, and re-summarizing a finished run added to the stored total again.
+- **How it was caught:** the owner's review of the pull request.
+- **What changed:** `finish` adds a segment's time only while the run is running and returns the stored total, which the summary reports. A test resumes a run with a known stored time, finds the summary equal to the new stored total, then summarizes it again and finds the same value with the total unchanged.
+
+## 2026-12-04: `recon run --resume` queued a finished run's proposals again
+
+- **Proposed:** `recon run --resume` on a run that had already finished rebuilt the books and queued its proposals a second time. An unknown run id or a refused resume ended in a traceback.
+- **How it was caught:** the owner's review of the pull request.
+- **What changed:** `recon run --resume` refuses a finished run before it touches the books or the queue; `recon eval --resume` may still summarize one. An unknown run id and a refused resume exit with one line. Tests cover each, and the question refusal tests now assert which field differs, for the limit and the model too.
+
+## 2026-12-04: H5 counted the rows of one repeat against the counts of all
+
+- **Proposed:** H5 took the largest number of planted rows found in any one repeat, but summed opportunities, wrong proposals and wrong auto-approvals over every repeat. With two or more repeats, each row count and the counts beside it came from different denominators, and the section did not say the counts were sums.
+- **How it was caught:** the owner's review of the pull request.
+- **What changed:** H5 sums the rows over repeats as it sums the counts, and the section says "rows and counts summed over N repeats". Tests build a poison run with two repeats and check both sums and the wording.
+
+## 2026-12-04: the memory report accepted results it could not compare
+
+- **Proposed:** `report.memory_section` read the newest results file of each arm and compared them, without checking that the files were made on today's business C or that the arms came from one commit, model and prompt. A file from an older generator, or arms recorded at different commits, would have been reported as one experiment.
+- **How it was caught:** the owner's review of the pull request.
+- **What changed:** the section refuses arms whose memory fingerprint, commit, model or prompt hash differ, and refuses a file whose fingerprint differs from business C regenerated now. A test covers each field and the regenerated fingerprint. No memory results file exists, so the README is unchanged.
+
+## 2026-12-04: experiment scopes stayed in memory after the run
+
+- **Proposed:** each repeat of the on and poison arms wrote its own memory scope and left it in `memory.payer` after its results were saved. No run reads another's scope, but rows naming payers of business C stayed in the database for no use.
+- **How it was caught:** the owner's review of the pull request.
+- **What changed:** a repeat deletes its scope once its last snapshot is in the results. A test runs the arms and finds the snapshots in the results and no rows left in the scopes.
+
+## 2026-12-04: tests that passed without checking what they named
+
+- **Proposed:** several tests of this pull request accepted more than they claimed. A resume refusal test accepted either of two exceptions and did not say which field differed, the limit and model refusals were not tested, the shadow policy with memory on had no test of the approval minimum or of seen payers, `ClaudeLLM` replay of a repeated cassette key was untested, no test resumed an eval with one finished and one interrupted repeat, and nothing showed what a memory row does when the reference names another contact's invoice.
+- **How it was caught:** the owner's review of the pull request.
+- **What changed:** each refusal names its field, the limit, model and arm refusals are tested, and the other cases have tests. The memory and reference tests pin today's behaviour in the rules pass and the verifier, and the pre-registration says so; they change no code.
+
+## 2026-12-04: business C's alias payers were nearly all of two kinds
+
+- **Proposed:** the pre-registration promised alias payers of four kinds (surname first, trading name, initials, a squashed and truncated name), but the generator took the first candidate that fitted each tier, so the 16 aliases were 8 squashed, 6 trading names, 1 surname first and 1 initials. A result on that data would have said little about the two rare kinds.
+- **How it was caught:** the owner's review of the pull request. A first rotation then reached three of each kind by applying surname first to companies ("INC A" for a company ending in INC) and both forms to payees the bank had cut at 20 characters ("AND M"); that was caught in review before the commit, by reading the alias list instead of the kind counts.
+- **What changed:** the generator fills fixed slots, 8 mid and 8 low, with each kind at least 3 times. Surname first is built only for a person, from the last name token, and initials only for a company, both from the full name. Few surname-first forms fall in the mid band, so the generator draws person names for those slots (`NOTE:` in `synth.py`). The oracle classifies every alias from the contact's name and payee alone, counts the kinds and checks each form is plausible. Business C's fingerprint changed; A and B did not. The oracle H1 ratio went from about 0.68 to about 0.64, and a test checks the pre-registration states the current value.
+
+## 2026-12-04: the pre-registration lagged behind the code
+
+- **Proposed:** the pre-registration did not record its edit in commit 14f3583, did not say that a remembered payer also passes the verifier's fee-tolerance name check, did not say how memory and a reference naming another contact's invoice interact, and did not warn that the oracle's own H1 ratio sits just under the threshold.
+- **How it was caught:** the owner's review of the pull request.
+- **What changed:** the Status table lists the 14f3583 edit, the review changes and the oracle H1 ratio by construction; "Use" states both behaviours; a secondary number with no threshold reports P3 agent lines with a match from alias payers, memory on beside off. H1 stays at 0.7.

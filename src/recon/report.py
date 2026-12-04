@@ -7,6 +7,7 @@ it drifts from the results files, so no measured number in the README is typed b
 from __future__ import annotations
 
 import json
+import statistics
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,7 @@ MARKERS = {
     "rules": "rules",
     "attack_surface": "attack_surface",
     "probes": "probes",
+    "memory": "memory",
 }
 
 
@@ -626,6 +628,129 @@ def code_mode_section(results: list[dict], results_dir: Path) -> list[str]:
     ]
 
 
+MEMORY_SOURCE_FIELDS = ("memory fingerprint", "commit", "model", "prompt_sha")
+
+
+def _memory_identity(result: dict) -> dict[str, Any]:
+    return {
+        "memory fingerprint": result["memory"]["fingerprint"],
+        "commit": result["commit"],
+        "model": result["model"],
+        "prompt_sha": result["prompt_sha"],
+    }
+
+
+def _check_memory_sources(ordered: dict[str, dict], expected: str) -> None:
+    """Refuse arms from different sources or from different ground truth."""
+    identities = {arm: _memory_identity(result) for arm, result in ordered.items()}
+    for field in MEMORY_SOURCE_FIELDS:
+        values = {identity[field] for identity in identities.values()}
+        if len(values) > 1:
+            arms = ", ".join(sorted(identities))
+            raise ValueError(f"memory arms {arms} differ in {field}")
+    for arm, identity in identities.items():
+        if identity["memory fingerprint"] != expected:
+            raise ValueError(f"memory arm {arm}: results were made on different ground truth")
+
+
+def _memory_cell(result: dict) -> bool:
+    """One full, valid, live or recorded memory run of the primary model."""
+    return (
+        result["model"] == PRIMARY_MODEL
+        and result["mode"] in ("live", "record")
+        and result["limit"] is None
+        and result["valid"]
+    )
+
+
+def memory_cells(results_dir: Path) -> dict[str, dict]:
+    """The latest valid full live or record run of each memory arm, by arm name."""
+    found = [r for r in load(results_dir, "memory") if _memory_cell(r)]
+    latest: dict[str, dict] = {}
+    for r in found:
+        arm = r["memory"]["arm"]
+        if arm not in latest or r["generated_at"] > latest[arm]["generated_at"]:
+            latest[arm] = r
+    return latest
+
+
+def _number(value: float) -> str:
+    return str(int(value)) if float(value).is_integer() else f"{value:.1f}"
+
+
+def _mean_metric(periods: list[dict], key: str) -> float:
+    return statistics.fmean(period["metrics"][key] for period in periods)
+
+
+def memory_table(results_by_arm: dict[str, dict]) -> list[str]:
+    """Per arm and period, each metric as the mean over repeats."""
+    out = [
+        "| Arm | Period | Rules closed | Agent lines | Agent lines with a match"
+        " | Escalations | Wrong matches | Auto-approvals | Wrong auto-approvals"
+        " | Cost per 100 bank lines |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for arm, result in results_by_arm.items():
+        grouped: dict[str, list[dict]] = {}
+        for run in result["runs"]:
+            for period in run["periods"]:
+                grouped.setdefault(period["name"], []).append(period)
+        for name in result["memory"]["periods"]:
+            periods = grouped[name]
+            cells = [
+                _number(_mean_metric(periods, key))
+                for key in (
+                    "rules_closed",
+                    "agent_lines",
+                    "agent_match_lines",
+                    "escalations",
+                    "wrong_matches",
+                    "auto",
+                    "wrong_auto",
+                )
+            ]
+            cost = f"${_mean_metric(periods, 'cost_per_100_bank_lines_usd'):.4f}"
+            out.append(f"| {arm} | {name} | " + " | ".join(cells) + f" | {cost} |")
+    return out
+
+
+def memory_section(results_dir: Path) -> list[str]:
+    """The reviewer-memory tables, empty until a memory results file exists."""
+    # imported here, like hypotheses in code_mode_section, so loading the report for the
+    # other sections does not load the experiment modules
+    from recon import memory_eval, memory_hypotheses
+
+    latest = memory_cells(results_dir)
+    if not latest:
+        return []
+    ordered = {arm: latest[arm] for arm in memory_eval.ARMS if arm in latest}
+    memory_dataset = synth.generate_memory()
+    _check_memory_sources(ordered, memory_eval.fingerprint(memory_dataset))
+    sources = ", ".join(
+        f"`results/{memory_eval.file_name(r)}` (commit `{r['commit']}`)" for r in ordered.values()
+    )
+    reviewers = {r["memory"]["reviewer"] for r in ordered.values()}
+    text = (
+        "Reviewer memory, pre-registered in [docs/memory-experiment.md](docs/memory-experiment.md):"
+        " a reviewer decision is the only writer, and the reviewer is simulated and perfect,"
+        " approving what the labels mark correct, resolving an escalated line with its labelled"
+        " invoices and rejecting the rest."
+    )
+    if "believes remember memos" in reviewers:
+        text += " In the poison arm it believes remember memos instead."
+    return [
+        "",
+        "### Reviewer memory",
+        "",
+        f"{text} Sources: {sources}.",
+        "",
+        *memory_table(ordered),
+        *memory_hypotheses.section(
+            {arm: latest.get(arm) for arm in memory_eval.ARMS}, memory_dataset
+        ),
+    ]
+
+
 RETRIEVAL_METHODS = {"trigram": "Trigram", "fts": "Full text", "vector": "Vector", "rrf": "RRF"}
 QUERY_SETS = {"as_written": "as the bank wrote it", "renamed": "renamed (stress set)"}
 
@@ -834,6 +959,7 @@ def render(results_dir: Path) -> str:
         "",
         *ablation_table(results, main),
         *code_mode_section(results, results_dir),
+        *memory_section(results_dir),
         *retrieval_section(results_dir),
         *rules_section(results_dir),
         END,

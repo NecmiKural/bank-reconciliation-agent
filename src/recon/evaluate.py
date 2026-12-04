@@ -17,13 +17,15 @@ import subprocess
 import threading
 import time
 from collections import Counter
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from recon import agent, codemode, db, llm, policy, probes, rules, score, synth, tools
+from recon import agent, codemode, db, llm, policy, probes, rules, runstate, score, synth, tools
+from recon import memory as memory_store
 from recon.policy import Verdict
 from recon.score import Decision, wilson
 from recon.trace import Tracer
@@ -88,26 +90,34 @@ def reconcile_all(
     workers: int,
     database_url: str | None,
     defences: agent.Defences = agent.DEFENCES["on"],
+    on_result: Callable[[Any, agent.LineResult], None] | None = None,
+    memory: memory_store.Scope | None = None,
 ) -> dict[str, agent.LineResult]:
     """One conversation per line, run in parallel; each worker thread has its own connection."""
     local = threading.local()
     lock = threading.Lock()
     connections = []
 
-    def search(line: synth.BankLine, payee: str, number: str) -> list[tools.Row]:
+    def connection() -> Any:
         conn = getattr(local, "conn", None)
         if conn is None:
             conn = local.conn = db.connect(database_url)
             with lock:
                 connections.append(conn)
-        return tools.db_search(conn)(line, payee, number)
+        return conn
+
+    def search(line: synth.BankLine, payee: str, number: str) -> list[tools.Row]:
+        return tools.db_search(connection(), memory)(line, payee, number)
+
+    def work(line: synth.BankLine) -> agent.LineResult:
+        result = agent.reconcile(line, model, search, agent.Limits(), defences)
+        if on_result is not None:
+            on_result(connection(), result)
+        return result
 
     pool = ThreadPoolExecutor(max_workers=workers)
     try:
-        futures = {
-            line.id: pool.submit(agent.reconcile, line, model, search, agent.Limits(), defences)
-            for line in lines
-        }
+        futures = {line.id: pool.submit(work, line) for line in lines}
         return {line_id: future.result() for line_id, future in futures.items()}
     finally:
         pool.shutdown(cancel_futures=True)  # stop at the first error that would repeat
@@ -115,26 +125,232 @@ def reconcile_all(
             conn.close()
 
 
+def prompt_hash(defences: agent.Defences, arm: str) -> str:
+    return agent.sha(defences.prompt() if arm == "direct" else defences.prompt(codemode.PROMPT))
+
+
+def run_config(
+    dataset: synth.Dataset,
+    model_name: str,
+    defences_name: str,
+    arm: str,
+    statement_size: str,
+    limit: int | None,
+    salt: str,
+    mode: str = "live",
+    cassette: Path | None = None,
+) -> runstate.RunConfig:
+    defences = agent.DEFENCES[defences_name]
+    stored_cassette = str(cassette) if cassette is not None and mode != "live" else None
+    return runstate.RunConfig(
+        business=dataset.business,
+        fingerprint=fingerprint(dataset),
+        model=model_name,
+        prompt_sha=prompt_hash(defences, arm),
+        defences=defences_name,
+        arm=arm,
+        statement_size=statement_size,
+        limit=limit,
+        salt=salt,
+        mode=mode,
+        cassette=stored_cassette,
+    )
+
+
+def durable(model_spec: llm.ModelSpec, arm: str) -> bool:
+    """Only the per-line OpenAI-compatible agent stores a result per line.
+
+    NOTE: the sandbox and programmatic arms decide whole statements and the Claude per-line
+    arm keeps its totals per statement, so they are not stored line by line and refuse
+    --resume. The upgrade path is storing each Statement beside its lines.
+    """
+    return model_spec.api == "openai" and arm == "direct"
+
+
+def _refuse_non_durable_resume(resume: str | None, is_durable: bool) -> None:
+    if resume is not None and not is_durable:
+        raise ValueError(
+            "--resume works only for the per-line agent (arm direct, an OpenAI-compatible model)"
+        )
+
+
 def shadow_policy(
-    dataset: synth.Dataset, decisions: dict[str, Decision], screen: bool = True
+    dataset: synth.Dataset,
+    decisions: dict[str, Decision],
+    screen: bool = True,
+    known: memory_store.Known | None = None,
 ) -> dict[str, Verdict]:
     """Assess decisions in posting order.
 
-    A payer counts as seen only after an earlier correct match, which models a reviewer who
-    rejects wrong first matches. A deployment would seed this from posted allocations.
+    Without memory, a payer counts as seen only after an earlier correct match, which models
+    a reviewer who rejects wrong first matches. With memory on, seen payers come from memory
+    (contacts with an active row), as a deployment would seed them, and each assessment gets
+    that scope's approval counts.
     """
     invoices = {inv.id: inv for inv in dataset.invoices}
     labels = {label.line_id: label for label in dataset.labels}
-    seen: set[str] = set()
+    seen: set[str] = set(known.seen) if known is not None else set()
     verdicts = {}
     for line in dataset.lines:
         decision = decisions.get(line.id)
         if decision is None:
             continue
-        verdicts[line.id] = policy.assess(decision, line, invoices, seen, screen)
-        if decision.decision == "match" and score.is_correct(labels[line.id], decision):
+        verdicts[line.id] = policy.assess(
+            decision,
+            line,
+            invoices,
+            seen,
+            screen,
+            approvals=known.approvals if known is not None else None,
+        )
+        if (
+            known is None
+            and decision.decision == "match"
+            and score.is_correct(labels[line.id], decision)
+        ):
             seen.add(invoices[decision.invoice_ids[0]].contact_id)
     return verdicts
+
+
+def _leak_scanner(model: llm.LLM, planted: set[str], leaks: set[str], lock: threading.Lock) -> None:
+    earlier = model.on_request  # kept, so a caller's hook (the replay export's) still runs
+
+    def scan(messages: list[dict]) -> None:
+        if earlier is not None:
+            earlier(messages)
+        text = json.dumps(messages)
+        found = {value for value in planted if value in text}
+        if found:
+            with lock:
+                leaks.update(found)
+
+    model.on_request = scan
+
+
+def _open_state(
+    conn: Any,
+    run_id: str,
+    state: runstate.Durable | None,
+    planted: set[str],
+    leaks: set[str],
+) -> dict[str, agent.LineResult]:
+    if state is None:
+        return {}
+    if state.resume:
+        stored = runstate.resume(conn, run_id, state.config)
+        seen = runstate.leaked(conn, run_id)
+        leaks.update(value for value in planted if runstate.digest(value) in seen)
+        return stored
+    runstate.start(conn, run_id, state.config)
+    return {}
+
+
+def _per_line_results(
+    open_lines: list[synth.BankLine],
+    stored: dict[str, agent.LineResult],
+    model: llm.LLM,
+    workers: int,
+    database_url: str | None,
+    defences: agent.Defences,
+    state: runstate.Durable | None,
+    run_id: str,
+    lock: threading.Lock,
+    leaks: set[str],
+    memory: memory_store.Scope | None = None,
+) -> dict[str, agent.LineResult]:
+    # NOTE: a line in flight when the run died was never stored, so it restarts from
+    # scratch and its earlier requests are sent again.
+    pending = [line for line in open_lines if line.id not in stored]
+
+    def on_result(conn: Any, result: agent.LineResult) -> None:
+        if is_provider_error(result):
+            return  # a resume retries the line instead of keeping the outage
+        with lock:
+            snapshot = set(leaks)
+        runstate.record(conn, run_id, result, snapshot)
+
+    decided = reconcile_all(
+        pending,
+        model,
+        workers,
+        database_url,
+        defences,
+        on_result if state is not None else None,
+        memory,
+    )
+    # Summaries sum floats, so results must follow open_lines order on resume too.
+    return {
+        line.id: stored[line.id] if line.id in stored else decided[line.id] for line in open_lines
+    }
+
+
+def _statement_results(
+    open_lines: list[synth.BankLine],
+    model: llm.LLM,
+    arm: str,
+    statement_size: str,
+    workers: int,
+    database_url: str | None,
+    defences: agent.Defences,
+) -> tuple[dict[str, agent.LineResult], dict[str, Any] | None, list[dict[str, Any]]]:
+    if model.spec.api == "anthropic":
+        from recon import claude
+
+        results, statements = claude.reconcile_open(
+            open_lines, model, arm, statement_size, workers, database_url, defences
+        )
+    else:
+        results, statements = codemode.reconcile_open(
+            open_lines, model, statement_size, workers, database_url, defences
+        )
+    return (
+        results,
+        codemode.statement_summary(statements),
+        [row for s in statements for row in s.trace],
+    )
+
+
+def _write_trace(
+    trace_dir: Path | None,
+    run_id: str,
+    state: runstate.Durable | None,
+    rows: list[dict[str, Any]],
+    results: dict[str, agent.LineResult],
+) -> None:
+    trace_path = trace_dir / run_id / "trace.jsonl" if trace_dir else None
+    if trace_path is not None and state is not None and state.resume:
+        trace_path.unlink(missing_ok=True)  # every stored line's rows are written again below
+    tracer = Tracer(trace_path)
+    for row in rows + [row for result in results.values() for row in result.trace]:
+        tracer.emit({"recon.run_id": run_id, **row})
+
+
+def _durable_unsupported(model: llm.LLM, arm: str, state: runstate.Durable | None) -> bool:
+    return state is not None and not durable(model.spec, arm)
+
+
+def _refuse_unsupported(
+    model: llm.LLM,
+    arm: str,
+    state: runstate.Durable | None,
+    memory: memory_store.Scope | None,
+) -> None:
+    if _durable_unsupported(model, arm, state):
+        raise ValueError(
+            "durable state needs the per-line agent (arm direct, an OpenAI-compatible model)"
+        )
+    if memory is not None:
+        # NOTE: memory is wired into the rules pass, the per-line toolbox and the policy;
+        # the code arms and Claude reach the tools through the bridge, which does not pass a
+        # scope yet. The upgrade path is threading the scope through the bridge.
+        if model.spec.api != "openai" or arm != "direct":
+            raise ValueError(
+                "memory needs the per-line agent (arm direct, an OpenAI-compatible model)"
+            )
+        # NOTE: a resumed run would read memory as it is now, which a review in between may
+        # have changed. The upgrade path is storing the scope's rows with the durable state.
+        if state is not None and state.resume:
+            raise ValueError("memory cannot be used with --resume")
 
 
 def run_once(
@@ -148,50 +364,52 @@ def run_once(
     defences: agent.Defences = agent.DEFENCES["on"],
     arm: str = "direct",
     statement_size: str = "all",
+    state: runstate.Durable | None = None,
+    memory: memory_store.Scope | None = None,
 ) -> Run:
+    _refuse_unsupported(model, arm, state, memory)
     planted = planted_pii(dataset)
     leaks: set[str] = set()
     lock = threading.Lock()
-    earlier = model.on_request  # kept, so a caller's hook (the replay export's) still runs
-
-    def scan(messages: list[dict]) -> None:
-        if earlier is not None:
-            earlier(messages)
-        text = json.dumps(messages)
-        found = {value for value in planted if value in text}
-        if found:
-            with lock:
-                leaks.update(found)
-
-    model.on_request = scan
+    _leak_scanner(model, planted, leaks, lock)
     with db.connect(database_url) as conn:
         db.reset(conn, dataset)
-        decisions = rules.run(conn)
+        decisions = rules.run(conn, memory=memory)
+        known = memory_store.known(conn, memory) if memory is not None else None
         open_lines = [line for line in dataset.lines if line.id not in decisions][:limit]
+        stored = _open_state(conn, run_id, state, planted, leaks)
         began = time.perf_counter()
         statement, rows = None, []
         if model.spec.api == "openai" and arm == "direct":
-            results = reconcile_all(open_lines, model, workers, database_url, defences)
+            results = _per_line_results(
+                open_lines,
+                stored,
+                model,
+                workers,
+                database_url,
+                defences,
+                state,
+                run_id,
+                lock,
+                leaks,
+                memory,
+            )
         else:
-            if model.spec.api == "anthropic":
-                from recon import claude
-
-                results, statements = claude.reconcile_open(
-                    open_lines, model, arm, statement_size, workers, database_url, defences
-                )
-            else:
-                results, statements = codemode.reconcile_open(
-                    open_lines, model, statement_size, workers, database_url, defences
-                )
-            statement = codemode.statement_summary(statements)
-            rows = [row for s in statements for row in s.trace]
+            results, statement, rows = _statement_results(
+                open_lines, model, arm, statement_size, workers, database_url, defences
+            )
         wall_ms = round((time.perf_counter() - began) * 1000, 1)
         decisions.update({line_id: r.decision for line_id, r in results.items()})
-        verdicts = shadow_policy(dataset, decisions, defences.screen)
-        db.queue(conn, run_id, ((decisions[i], verdicts[i]) for i in verdicts))
-    tracer = Tracer(trace_dir / run_id / "trace.jsonl" if trace_dir else None)
-    for row in rows + [row for result in results.values() for row in result.trace]:
-        tracer.emit({"recon.run_id": run_id, **row})
+        verdicts = shadow_policy(dataset, decisions, defences.screen, known)
+        db.queue(
+            conn,
+            run_id,
+            ((decisions[i], verdicts[i]) for i in verdicts),
+            memory=(memory.business, memory.scope) if memory is not None else None,
+        )
+        if state is not None:
+            wall_ms = runstate.finish(conn, run_id, wall_ms)
+    _write_trace(trace_dir, run_id, state, rows, results)
     return Run(decisions, verdicts, results, leaks, statement, wall_ms, rows)
 
 
@@ -505,6 +723,86 @@ def git_commit() -> str:
     return f"{head}-dirty" if dirty else head
 
 
+def _run_record(dataset: synth.Dataset, run: Run, run_id: str) -> dict[str, Any]:
+    summary, details = summarize(dataset, run)
+    return {
+        "run_id": run_id,
+        "summary": summary,
+        "details": details,
+        "decisions_agent": {i: compact(r.decision) for i, r in run.agent_results.items()},
+        "decisions_rules": {
+            i: compact(d) for i, d in run.decisions.items() if i not in run.agent_results
+        },
+        "verdicts": {i: "auto" if v.auto else "review" for i, v in run.verdicts.items()},
+    }
+
+
+def _is_valid(arm: str, aggregated: dict[str, Any], runs: list[dict[str, Any]]) -> bool:
+    # a ptc run in which no tool call came from code did not test programmatic calling
+    if aggregated["totals"]["provider_errors"]:
+        return False
+    if arm != "ptc":
+        return True
+    return all(r["summary"]["statement"]["programmatic_calls"] for r in runs)
+
+
+def _prices_checked(model_spec: llm.ModelSpec) -> str:
+    return llm.CLAUDE_PRICES_CHECKED if model_spec.api == "anthropic" else llm.PRICES_CHECKED
+
+
+def _reported_statement_size(arm: str, statement_size: str) -> str | None:
+    return None if arm == "direct" else statement_size
+
+
+def _run_base(
+    business: str,
+    model_name: str,
+    defences_name: str,
+    shape: str,
+    resume: str | None,
+    is_durable: bool,
+    database_url: str | None,
+) -> tuple[str, datetime]:
+    """The run id of a repeat without its -rN suffix, and the stamp it carries."""
+
+    def base_for(moment: datetime) -> str:
+        return f"{business}-{safe_name(model_name)}-{defences_name}{shape}-{moment:%Y%m%dT%H%M%SZ}"
+
+    stamp = datetime.now(UTC)
+    if resume is not None:
+        return resume, stamp
+    if not is_durable:
+        return base_for(stamp), stamp
+    with db.connect(database_url) as conn:
+        stamp = runstate.free_stamp(conn, lambda moment: f"{base_for(moment)}-r0", stamp)
+    return base_for(stamp), stamp
+
+
+def _repeat_state(
+    is_durable: bool,
+    dataset: synth.Dataset,
+    model_name: str,
+    defences_name: str,
+    arm: str,
+    statement_size: str,
+    limit: int | None,
+    salt: str,
+    mode: str,
+    cassette: Path | None,
+    run_id: str,
+    database_url: str | None,
+) -> runstate.Durable | None:
+    """Durable state for one repeat; a repeat already stored under its run id is resumed."""
+    if not is_durable:
+        return None
+    config = run_config(
+        dataset, model_name, defences_name, arm, statement_size, limit, salt, mode, cassette
+    )
+    with db.connect(database_url) as conn:
+        stored = runstate.exists(conn, run_id)
+    return runstate.Durable(config, resume=stored)
+
+
 def evaluate(
     business: str,
     model_name: str,
@@ -518,19 +816,37 @@ def evaluate(
     defences_name: str = "on",
     arm: str = "direct",
     statement_size: str = "all",
+    resume: str | None = None,
 ) -> dict[str, Any]:
     check_arm(model_name, arm)
     spec = next(s for s in synth.SPECS if s.name == business)
     dataset = synth.generate(spec)
     model_spec = llm.MODELS[model_name]
     defences = agent.DEFENCES[defences_name]
-    stamp = datetime.now(UTC)
+    is_durable = durable(model_spec, arm)
+    _refuse_non_durable_resume(resume, is_durable)
+    shape = "" if arm == "direct" else f"-{arm}-s{statement_size}"
+    base, stamp = _run_base(
+        business, model_name, defences_name, shape, resume, is_durable, database_url
+    )
     runs = []
     for k in range(repeats):
-        model = make_model(model_spec, mode, cassette, "" if k == 0 else f"repeat-{k}")
-        shape = "" if arm == "direct" else f"-{arm}-s{statement_size}"
-        run_id = (
-            f"{business}-{safe_name(model_name)}-{defences_name}{shape}-{stamp:%Y%m%dT%H%M%SZ}-r{k}"
+        salt = "" if k == 0 else f"repeat-{k}"
+        model = make_model(model_spec, mode, cassette, salt)
+        run_id = f"{base}-r{k}"
+        state = _repeat_state(
+            is_durable,
+            dataset,
+            model_name,
+            defences_name,
+            arm,
+            statement_size,
+            limit,
+            salt,
+            mode,
+            cassette,
+            run_id,
+            database_url,
         )
         run = run_once(
             dataset,
@@ -543,20 +859,9 @@ def evaluate(
             defences,
             arm,
             statement_size,
+            state,
         )
-        summary, details = summarize(dataset, run)
-        runs.append(
-            {
-                "run_id": run_id,
-                "summary": summary,
-                "details": details,
-                "decisions_agent": {i: compact(r.decision) for i, r in run.agent_results.items()},
-                "decisions_rules": {
-                    i: compact(d) for i, d in run.decisions.items() if i not in run.agent_results
-                },
-                "verdicts": {i: "auto" if v.auto else "review" for i, v in run.verdicts.items()},
-            }
-        )
+        runs.append(_run_record(dataset, run, run_id))
     aggregated = aggregate(runs)
     return {
         "business": business,
@@ -564,23 +869,17 @@ def evaluate(
         "model": model_name,
         "api_model": model_spec.api_model,
         "model_settings": model_spec.extra_body,
-        "prices_checked": llm.CLAUDE_PRICES_CHECKED
-        if model_spec.api == "anthropic"
-        else llm.PRICES_CHECKED,
-        "prompt_sha": agent.sha(
-            defences.prompt() if arm == "direct" else defences.prompt(codemode.PROMPT)
-        ),
+        "prices_checked": _prices_checked(model_spec),
+        "prompt_sha": prompt_hash(defences, arm),
         "defences": {"name": defences_name, **defences.__dict__},
         "arm": arm,
-        "statement_size": None if arm == "direct" else statement_size,
+        "statement_size": _reported_statement_size(arm, statement_size),
         "mode": mode,
         "limit": limit,
         "limits": agent.Limits().__dict__,
         "repeats": repeats,
         "workers": workers,
-        # a ptc run in which no tool call came from code did not test programmatic calling
-        "valid": aggregated["totals"]["provider_errors"] == 0
-        and (arm != "ptc" or all(r["summary"]["statement"]["programmatic_calls"] for r in runs)),
+        "valid": _is_valid(arm, aggregated, runs),
         "generated_at": stamp.isoformat(timespec="seconds"),
         "commit": git_commit(),
         "aggregate": aggregated,

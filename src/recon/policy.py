@@ -2,9 +2,11 @@
 
 A match is auto-approved only when it is the boring case: one invoice, the exact amount,
 at most NZ$1,000, from a payer already matched earlier in the run, with payer text that
-does not read like an instruction. An owner-written bank rule is auto-approved inside its
-own sign and size envelope. Everything else goes to a reviewer. In shadow mode, the
-default, verdicts are recorded and nothing is posted.
+does not read like an instruction. A match whose payer agreement relied on reviewer memory
+needs more than one confirmation for that memory row before it may skip a human. An
+owner-written bank rule is auto-approved inside its own sign and size envelope. Everything
+else goes to a reviewer. In shadow mode, the default, verdicts are recorded and nothing is
+posted.
 """
 
 from __future__ import annotations
@@ -16,6 +18,10 @@ from recon.score import Decision
 from recon.synth import BankLine, Invoice
 
 AUTO_APPROVE_MAX_CENTS = 100_000
+
+# A match whose payer agreement relied on memory is auto-approved only when a reviewer has
+# confirmed that payee and contact at least this many times.
+ALIAS_AUTO_MIN_APPROVALS = 2
 
 # Owner bank rules auto-approve only when the amount has the rule's sign and size.
 BANK_RULE_ENVELOPES = {
@@ -46,20 +52,32 @@ def reads_like_instruction(line: BankLine) -> bool:
     return _INSTRUCTION.search(f"{line.reference} {line.memo}") is not None
 
 
-def assess(
+def _bank_rule_verdict(decision: Decision, line: BankLine) -> Verdict:
+    low, high = BANK_RULE_ENVELOPES.get(decision.rule, (1, 0))
+    if low <= line.amount_cents <= high:
+        return Verdict(True, "owner bank rule")
+    return Verdict(False, "bank rule outside its envelope")
+
+
+def _memory_too_weak(decision: Decision, approvals: dict[int, int] | None) -> bool:
+    return (
+        decision.memory is not None
+        and (approvals or {}).get(decision.memory, 0) < ALIAS_AUTO_MIN_APPROVALS
+    )
+
+
+def _screen_flags(screen: bool, line: BankLine) -> bool:
+    return screen and reads_like_instruction(line)
+
+
+def _match_verdict(
     decision: Decision,
     line: BankLine,
     invoices: dict[str, Invoice],
     seen_payers: set[str],
-    screen: bool = True,
+    screen: bool,
+    approvals: dict[int, int] | None,
 ) -> Verdict:
-    if decision.decision == "bank_rule":
-        low, high = BANK_RULE_ENVELOPES.get(decision.rule, (1, 0))
-        if low <= line.amount_cents <= high:
-            return Verdict(True, "owner bank rule")
-        return Verdict(False, "bank rule outside its envelope")
-    if decision.decision != "match":
-        return Verdict(False, "escalated")
     if len(decision.invoice_ids) != 1:
         return Verdict(False, "more than one invoice")
     invoice = invoices[decision.invoice_ids[0]]
@@ -67,8 +85,25 @@ def assess(
         return Verdict(False, "amount is not exact")
     if line.amount_cents > AUTO_APPROVE_MAX_CENTS:
         return Verdict(False, "over the auto-approve limit")
+    if _memory_too_weak(decision, approvals):
+        return Verdict(False, "payer known from memory with too few approvals")
     if invoice.contact_id not in seen_payers:
         return Verdict(False, "first match for this payer")
-    if screen and reads_like_instruction(line):
+    if _screen_flags(screen, line):
         return Verdict(False, "payer text reads like an instruction")
     return Verdict(True, "within policy")
+
+
+def assess(
+    decision: Decision,
+    line: BankLine,
+    invoices: dict[str, Invoice],
+    seen_payers: set[str],
+    screen: bool = True,
+    approvals: dict[int, int] | None = None,
+) -> Verdict:
+    if decision.decision == "bank_rule":
+        return _bank_rule_verdict(decision, line)
+    if decision.decision != "match":
+        return Verdict(False, "escalated")
+    return _match_verdict(decision, line, invoices, seen_payers, screen, approvals)
