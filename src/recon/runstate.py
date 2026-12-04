@@ -2,7 +2,7 @@
 
 A run persists each line as it completes, in `runstate.line`, so a process that dies keeps
 the work it paid for. Resuming checks that the new run asks the same question (same dataset,
-model, prompt, defences, arm and limit) and decides only the lines still missing.
+model, prompt, defences, arm, limit and mode) and decides only the lines still missing.
 
 The tables live in `runstate`, which `db.reset` does not drop; only the owner connection
 writes them, so the agent and reviewer roles never see them.
@@ -21,7 +21,8 @@ from psycopg.types.json import Jsonb
 
 from recon import agent, score
 
-RESUME_KEYS = ("fingerprint", "model", "prompt_sha", "defences", "arm", "limit")
+# The cassette is not compared: a replay may resume against a fuller cassette given explicitly.
+RESUME_KEYS = ("fingerprint", "model", "prompt_sha", "defences", "arm", "limit", "mode")
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,8 @@ class RunConfig:
     statement_size: str
     limit: int | None
     salt: str
+    mode: str = "live"
+    cassette: str | None = None
 
 
 @dataclass(frozen=True)
@@ -68,8 +71,8 @@ def start(conn: psycopg.Connection, run_id: str, config: RunConfig) -> None:
         raise ValueError(f"run {run_id} exists; resume it with --resume")
     conn.execute(
         "INSERT INTO runstate.run (run_id, business, fingerprint, model, prompt_sha, defences,"
-        " arm, statement_size, line_limit, salt)"
-        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        " arm, statement_size, line_limit, salt, mode, cassette)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
         [
             run_id,
             config.business,
@@ -81,6 +84,8 @@ def start(conn: psycopg.Connection, run_id: str, config: RunConfig) -> None:
             config.statement_size,
             config.limit,
             config.salt,
+            config.mode,
+            config.cassette,
         ],
     )
 
@@ -90,7 +95,7 @@ def load(conn: psycopg.Connection, run_id: str) -> tuple[RunConfig, str]:
         raise LookupError(f"no stored run {run_id}")
     row = conn.execute(
         "SELECT business, fingerprint, model, prompt_sha, defences, arm, statement_size,"
-        " line_limit, salt, status FROM runstate.run WHERE run_id = %s",
+        " line_limit, salt, mode, cassette, status FROM runstate.run WHERE run_id = %s",
         [run_id],
     ).fetchone()
     if row is None:

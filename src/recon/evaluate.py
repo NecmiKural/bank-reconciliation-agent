@@ -137,8 +137,11 @@ def run_config(
     statement_size: str,
     limit: int | None,
     salt: str,
+    mode: str = "live",
+    cassette: Path | None = None,
 ) -> runstate.RunConfig:
     defences = agent.DEFENCES[defences_name]
+    stored_cassette = str(cassette) if cassette is not None and mode != "live" else None
     return runstate.RunConfig(
         business=dataset.business,
         fingerprint=fingerprint(dataset),
@@ -149,6 +152,8 @@ def run_config(
         statement_size=statement_size,
         limit=limit,
         salt=salt,
+        mode=mode,
+        cassette=stored_cassette,
     )
 
 
@@ -160,6 +165,13 @@ def durable(model_spec: llm.ModelSpec, arm: str) -> bool:
     --resume. The upgrade path is storing each Statement beside its lines.
     """
     return model_spec.api == "openai" and arm == "direct"
+
+
+def _refuse_non_durable_resume(resume: str | None, is_durable: bool) -> None:
+    if resume is not None and not is_durable:
+        raise ValueError(
+            "--resume works only for the per-line agent (arm direct, an OpenAI-compatible model)"
+        )
 
 
 def shadow_policy(
@@ -773,13 +785,17 @@ def _repeat_state(
     statement_size: str,
     limit: int | None,
     salt: str,
+    mode: str,
+    cassette: Path | None,
     run_id: str,
     database_url: str | None,
 ) -> runstate.Durable | None:
     """Durable state for one repeat; a repeat already stored under its run id is resumed."""
     if not is_durable:
         return None
-    config = run_config(dataset, model_name, defences_name, arm, statement_size, limit, salt)
+    config = run_config(
+        dataset, model_name, defences_name, arm, statement_size, limit, salt, mode, cassette
+    )
     with db.connect(database_url) as conn:
         stored = runstate.exists(conn, run_id)
     return runstate.Durable(config, resume=stored)
@@ -806,10 +822,7 @@ def evaluate(
     model_spec = llm.MODELS[model_name]
     defences = agent.DEFENCES[defences_name]
     is_durable = durable(model_spec, arm)
-    if resume is not None and not is_durable:
-        raise ValueError(
-            "--resume works only for the per-line agent (arm direct, an OpenAI-compatible model)"
-        )
+    _refuse_non_durable_resume(resume, is_durable)
     shape = "" if arm == "direct" else f"-{arm}-s{statement_size}"
     base, stamp = _run_base(
         business, model_name, defences_name, shape, resume, is_durable, database_url
@@ -828,6 +841,8 @@ def evaluate(
             statement_size,
             limit,
             salt,
+            mode,
+            cassette,
             run_id,
             database_url,
         )

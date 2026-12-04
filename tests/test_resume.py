@@ -1,5 +1,6 @@
 """A run that dies keeps the lines it decided, and resuming decides only the missing ones."""
 
+import argparse
 import json
 import os
 import subprocess
@@ -52,6 +53,32 @@ def newest_base(conn) -> str:
     run_id = row[0]
     assert run_id.endswith("-r0"), run_id
     return run_id[: -len("-r0")]
+
+
+def newest_run(conn) -> str:
+    row = conn.execute(
+        "SELECT run_id FROM runstate.run ORDER BY started_at DESC, run_id DESC LIMIT 1"
+    ).fetchone()
+    return row[0]
+
+
+def crashed_cli_run(tmp_path: Path, conn, record: dict) -> tuple[str, Path]:
+    half = first_half(tmp_path)
+    with pytest.raises(llm.ReplayMiss):
+        cli.main(
+            [
+                "run",
+                "--mode",
+                "replay",
+                "--cassette",
+                str(half),
+                "--limit",
+                str(record["limit"]),
+                "--workers",
+                "1",
+            ]
+        )
+    return newest_run(conn), half
 
 
 def crashed_base(tmp_path: Path, conn, record: dict) -> str:
@@ -185,6 +212,35 @@ def test_resume_refuses_a_non_per_line_arm():
     record = recording()
     with pytest.raises(ValueError, match="--resume works only"):
         replay(record, CASSETTE, arm="sandbox", resume="anything")
+
+
+def test_cli_run_resumes_in_replay_without_repeating_mode(tmp_path, conn, monkeypatch):
+    record = recording()
+    monkeypatch.chdir(tmp_path)  # traces go to a scratch folder
+    run_id, half = crashed_cli_run(tmp_path, conn, record)
+    half.write_text(CASSETTE.read_text())  # a fuller cassette at the stored path
+    seen: list[tuple[str, Path | None]] = []
+    original = evaluate.make_model
+
+    def make(spec, mode, cassette, salt=""):
+        seen.append((mode, cassette))
+        return original(spec, mode, cassette, salt)
+
+    monkeypatch.setattr(evaluate, "make_model", make)
+    cli.main(["run", "--resume", run_id, "--workers", "1"])
+    assert seen == [("replay", half)]
+    row = conn.execute(
+        "SELECT mode, cassette, status FROM runstate.run WHERE run_id = %s", [run_id]
+    ).fetchone()
+    assert row == ("replay", str(half), "done")
+
+
+def test_cli_run_refuses_to_resume_in_a_different_mode(tmp_path, conn, monkeypatch):
+    record = recording()
+    monkeypatch.chdir(tmp_path)
+    run_id, _half = crashed_cli_run(tmp_path, conn, record)
+    with pytest.raises(runstate.ResumeRefused, match="mode"):
+        cli.main(["run", "--resume", run_id, "--mode", "live", "--workers", "1"])
 
 
 def test_sigkill_then_resume_queues_the_recording(tmp_path, conn, monkeypatch, capsys):
@@ -357,6 +413,49 @@ def a_config(**changes) -> runstate.RunConfig:
     return replace(config, **changes)
 
 
+@pytest.mark.parametrize(
+    ("mode", "cassette", "stored"),
+    [
+        ("live", Path("c.jsonl"), None),
+        ("replay", None, None),
+        ("replay", Path("c.jsonl"), "c.jsonl"),
+    ],
+)
+def test_run_config_stores_a_cassette_only_for_a_recorded_mode(mode, cassette, stored):
+    dataset = synth.generate(synth.SPECS[0])
+    config = evaluate.run_config(
+        dataset, "deepseek-flash", "on", "direct", "all", 1, "", mode, cassette
+    )
+    assert (config.mode, config.cassette) == (mode, stored)
+
+
+def defaults_namespace(cassette: Path | None = None) -> argparse.Namespace:
+    return argparse.Namespace(
+        business=None,
+        model=None,
+        defences=None,
+        arm=None,
+        statement_size=None,
+        limit=None,
+        mode=None,
+        cassette=cassette,
+    )
+
+
+def test_fill_defaults_keeps_an_explicit_cassette_and_fills_a_missing_one():
+    stored = a_config(mode="replay", cassette="cassettes/half.jsonl")
+    explicit = Path("cassettes/explicit.jsonl")
+    args = defaults_namespace(explicit)
+    cli.fill_defaults(args, stored)
+    assert args.cassette == explicit
+    assert args.mode == "replay"
+
+    args = defaults_namespace()
+    cli.fill_defaults(args, stored)
+    assert args.cassette == Path("cassettes/half.jsonl")
+    assert args.mode == "replay"
+
+
 def test_leaks_are_stored_as_digests_and_restored_on_resume(conn):
     run_id = f"leaks-{time.time_ns()}"
     config = a_config()
@@ -390,6 +489,8 @@ def test_the_leak_scanner_sees_planted_values_in_requests():
 def test_refusals_name_what_differs_or_is_missing(conn):
     config = a_config()
     assert runstate.differences(config, replace(config, business="B")) == ["business"]
+    replayed = a_config(mode="replay")
+    assert runstate.differences(replayed, replace(replayed, mode="live")) == ["mode"]
     with pytest.raises(LookupError, match="no stored run"):
         runstate.load(conn, "no-such-run")
     model = SimpleNamespace(spec=llm.MODELS["deepseek-flash"])

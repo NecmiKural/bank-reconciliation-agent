@@ -34,6 +34,7 @@ RUN_DEFAULTS = {
     "defences": "on",
     "arm": "direct",
     "statement_size": "all",
+    "mode": "live",
 }
 
 
@@ -91,26 +92,43 @@ def _new_run_id(args: argparse.Namespace) -> str:
 
 
 def _run_state(
-    args: argparse.Namespace, ds: synth.Dataset, is_durable: bool
+    args: argparse.Namespace,
+    ds: synth.Dataset,
+    is_durable: bool,
+    mode: str,
+    cassette: Path | None,
 ) -> runstate.Durable | None:
     if not is_durable:
         return None
     config = evaluate.run_config(
-        ds, args.model, args.defences, args.arm, args.statement_size, args.limit, ""
+        ds, args.model, args.defences, args.arm, args.statement_size, args.limit, "", mode, cassette
     )
     return runstate.Durable(config, resume=bool(args.resume))
 
 
 def fill_defaults(args: argparse.Namespace, stored: runstate.RunConfig | None) -> None:
     """Fill the options the user left out, from the stored run when resuming."""
-    source = (
-        RUN_DEFAULTS if stored is None else {name: getattr(stored, name) for name in RUN_DEFAULTS}
-    )
+    _fill_from(args, RUN_DEFAULTS if stored is None else _stored_defaults(stored))
+    if stored is not None:
+        _fill_stored(args, stored)
+
+
+def _stored_defaults(stored: runstate.RunConfig) -> dict[str, object]:
+    return {name: getattr(stored, name) for name in RUN_DEFAULTS}
+
+
+def _fill_from(args: argparse.Namespace, source: dict[str, object]) -> None:
     for name, value in source.items():
         if getattr(args, name) is None:
             setattr(args, name, value)
-    if stored is not None and args.limit is None:
+
+
+def _fill_stored(args: argparse.Namespace, stored: runstate.RunConfig) -> None:
+    """Fill the fields RUN_DEFAULTS does not cover, keeping any value the user gave."""
+    if args.limit is None:
         args.limit = stored.limit
+    if args.cassette is None and stored.cassette is not None:
+        args.cassette = Path(stored.cassette)
 
 
 def _print_run(ds: synth.Dataset, run: evaluate.Run) -> None:
@@ -130,6 +148,15 @@ def _print_run(ds: synth.Dataset, run: evaluate.Run) -> None:
         )
 
 
+def _check_resume_durable(args: argparse.Namespace) -> bool:
+    is_durable = evaluate.durable(llm.MODELS[args.model], args.arm)
+    if args.resume and not is_durable:
+        raise SystemExit(
+            "--resume works only for the per-line agent (arm direct, an OpenAI-compatible model)"
+        )
+    return is_durable
+
+
 def cmd_run(args: argparse.Namespace) -> None:
     """One run with a line-by-line printout; leaves its proposals in the queue for review."""
     stored = _stored_config(args.resume)
@@ -138,18 +165,13 @@ def cmd_run(args: argparse.Namespace) -> None:
     cassette = args.cassette or default_cassette(
         args.business, args.model, args.arm, args.statement_size
     )
+    recorded = None if args.mode == "live" else cassette
     evaluate.check_arm(args.model, args.arm)
-    is_durable = evaluate.durable(llm.MODELS[args.model], args.arm)
-    if args.resume and not is_durable:
-        raise SystemExit(
-            "--resume works only for the per-line agent (arm direct, an OpenAI-compatible model)"
-        )
-    model = evaluate.make_model(
-        llm.MODELS[args.model], args.mode, None if args.mode == "live" else cassette
-    )
+    is_durable = _check_resume_durable(args)
+    model = evaluate.make_model(llm.MODELS[args.model], args.mode, recorded)
     run_id = args.resume or _new_run_id(args)
     defences = agent.DEFENCES[args.defences]
-    state = _run_state(args, ds, is_durable)
+    state = _run_state(args, ds, is_durable, args.mode, recorded)
     run = evaluate.run_once(
         ds,
         model,
@@ -402,7 +424,7 @@ def main(argv: list[str] | None = None) -> None:
         businesses = sorted(SPECS) + (["C"] if name == "eval" else [])
         p.add_argument("--business", choices=businesses, default=None)
         p.add_argument("--model", choices=sorted(llm.MODELS), default=None)
-        p.add_argument("--mode", choices=("live", "record", "replay"), default="live")
+        p.add_argument("--mode", choices=("live", "record", "replay"), default=None)
         p.add_argument("--cassette", type=Path, default=None)
         p.add_argument("--limit", type=int, default=None, help="only the first N open lines")
         p.add_argument("--workers", type=int, default=8)

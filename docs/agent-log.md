@@ -115,3 +115,9 @@ Notable mistakes a coding agent made in this repository, and how they were caugh
 - **Proposed:** `db.resolve` over several invoices reused the approval's split check, which adds up the invoices' face amounts. An invoice already part paid was allocated its full amount again and marked paid, so its allocations came to more than it was ever owed. The single-invoice resolve counted the balance; the split path did not.
 - **How it was caught:** an automated code reviewer on the pull request.
 - **What changed:** a split resolve shares the line by what each invoice still owes and must add up to that exactly. An approved split still posts the face amounts the verifier checked, as it did before resolve existed. A test part pays an invoice, then refuses a line equal to the face amounts and posts one equal to the balances. No recorded run used resolve.
+
+## 2026-12-04: a resumed run could switch from a cassette to the live provider
+
+- **Proposed:** a durable run stored its business, data, model, prompt, defences, arm and limit, but not its mode or cassette, and `--mode` defaulted to `live`. A replay or record run resumed without repeating `--mode` would have sent its missing lines to the live provider and saved them with the cassette answers as one run.
+- **How it was caught:** an automated code reviewer on the pull request.
+- **What changed:** each run stores its mode and cassette; a resume refuses a different mode and takes an omitted `--mode` or `--cassette` from the stored run. Tests resume a replay without `--mode`, which stays on the cassette, and refuse a resume in another mode. No recorded run was resumed.

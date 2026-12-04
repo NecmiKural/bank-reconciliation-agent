@@ -30,6 +30,8 @@ CREATE TABLE IF NOT EXISTS runstate.run (
     statement_size text NOT NULL,
     line_limit     integer,
     salt           text NOT NULL,
+    mode           text NOT NULL CHECK (mode IN ('live', 'record', 'replay')),
+    cassette       text,
     status         text NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'done')),
     -- sha256 hex of each planted personal-data value seen in an outbound request, never the value
     leaks          text[] NOT NULL DEFAULT '{}',
