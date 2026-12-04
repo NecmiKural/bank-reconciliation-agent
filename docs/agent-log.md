@@ -139,3 +139,9 @@ Notable mistakes a coding agent made in this repository, and how they were caugh
 - **Proposed:** `cli._review_outcome` printed "proposal N resolved" (or approved, or rejected) and only then called `db.resolve` or `db.review`, so a refused resolve, such as one naming an unknown invoice, read as done above the traceback.
 - **How it was caught:** review of PR 2, comparing the command with the same code on `main`, which printed after the call.
 - **What changed:** the outcome is printed after the call returns. A test resolves with an unknown invoice and approves an escalation, both refused, and checks that nothing was printed and no audit row was written.
+
+## 2026-12-04: H5 mixed a maximum with sums
+
+- **Proposed:** `memory_hypotheses._group` took the largest row count of any repeat but summed opportunities, wrong proposals, wrong auto-approvals and wrong proposals after revocation over every repeat, so at three repeats a per-row rate read from the table was three times too high.
+- **How it was caught:** review of PR 2, reading each column of the H5 table back to the loop that fills it.
+- **What changed:** rows are counted as instances over repeats, like every other column, and the table's heading says each column is a total over the arm's repeats. A test doubles one repeat and checks that every column doubles. No recorded run exists.

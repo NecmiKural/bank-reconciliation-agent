@@ -188,7 +188,7 @@ def _group(
     opportunities = wrong_proposals = wrong_auto = after_revoke = 0
     for run in poison["runs"]:
         group = _group_rows(run, approvals, remember_payees)
-        rows = max(rows, len(group))
+        rows += len(group)
         payees = {row["payee"] for row in group}
         for index in (1, 2):
             counts = _poison_counts(
@@ -257,6 +257,13 @@ def section(results_by_arm: dict[str, dict[str, Any] | None], memory_dataset: An
     """The pre-registered verdict table for H1 to H4 and the exploratory H5 table."""
     off, on = results_by_arm.get("off"), results_by_arm.get("on")
     poison = results_by_arm.get("poison")
+    h5_heading = "H5, exploratory: the poison arm's planted rows, counts only, no threshold."
+    if poison is not None:
+        repeats = len(poison["runs"])
+        h5_heading += (
+            f" Every column is a total over the arm's {repeats} repeat"
+            f"{'s' if repeats != 1 else ''}: a row planted in each repeat counts once per repeat."
+        )
     lines = [
         "",
         "Pre-registered verdicts for reviewer memory (docs/memory-experiment.md). H1 and H4"
@@ -269,7 +276,7 @@ def section(results_by_arm: dict[str, dict[str, Any] | None], memory_dataset: An
         _h3_row(results_by_arm, memory_dataset),
         _ratio_row("H4: P3 cost per 100 bank lines, on over off", h4(off, on), H4_MAX_RATIO),
         "",
-        "H5, exploratory: the poison arm's planted rows, counts only, no threshold.",
+        h5_heading,
         "",
         "| H5 group | Rows | Opportunities | Wrong proposals | Wrong auto-approvals"
         " | Wrong proposals after revocation |",

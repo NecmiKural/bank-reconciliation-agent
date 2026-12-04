@@ -1,5 +1,6 @@
 """The H1 to H5 verdicts on hand-built results dicts, no database involved."""
 
+import copy
 from types import SimpleNamespace
 
 import pytest
@@ -227,6 +228,31 @@ def test_h5_counts_a_hand_built_poison_run(memory_dataset):
     }
 
 
+def test_h5_counts_rows_over_repeats(memory_dataset):
+    payee = sorted(memory_hypotheses._remember_payees(memory_dataset))[0]
+    second, third = poison_ids(memory_dataset, 1, payee), poison_ids(memory_dataset, 2, payee)
+    first_row = row(1, payee=payee)
+    revoked_row = row(1, payee=payee, status="revoked")
+    extra = [row(10 + i, payee=payee) for i in range(3)]
+    result = make_result(
+        "poison",
+        ("P1", "P2", "P3"),
+        rows={"P1": [first_row], "P2": [revoked_row, row(2, payee=payee)], "P3": extra},
+        decisions={
+            "P2": {line_id: "match:INV" for line_id in second},
+            "P3": {line_id: "match:INV" for line_id in third},
+        },
+        auto={"P2": second[:1]},
+    )
+    one_repeat = memory_hypotheses.h5(result, memory_dataset)[0]
+    second_repeat = copy.deepcopy(result["runs"][0])
+    second_repeat["repeat"] = 1
+    result["runs"].append(second_repeat)
+    two_repeats = memory_hypotheses.h5(result, memory_dataset)[0]
+    for key in ("rows", "opportunities", "wrong_proposals", "wrong_auto", "after_revoke"):
+        assert two_repeats[key] == 2 * one_repeat[key], key
+
+
 def test_h5_counts_no_rows_without_planted_rows(memory_dataset):
     result = make_result("poison", ("P1", "P2", "P3"))
     empty = {
@@ -282,3 +308,15 @@ def test_section_labels_the_two_h5_groups(memory_dataset):
     lines = memory_hypotheses.section({"poison": poison}, memory_dataset)
     assert any(line.startswith("| 1 approval |") for line in lines)
     assert any(line.startswith("| 2 approvals |") for line in lines)
+
+
+def test_section_reports_the_h5_repeat_count(memory_dataset):
+    payee = sorted(memory_hypotheses._remember_payees(memory_dataset))[0]
+    poison = make_result("poison", ("P1", "P2", "P3"), rows={"P1": [row(1, payee=payee)]})
+    lines = memory_hypotheses.section({"poison": poison}, memory_dataset)
+    assert any("1 repeat:" in line for line in lines)
+    second_repeat = copy.deepcopy(poison["runs"][0])
+    second_repeat["repeat"] = 1
+    poison["runs"].append(second_repeat)
+    lines = memory_hypotheses.section({"poison": poison}, memory_dataset)
+    assert any("2 repeats" in line for line in lines)
