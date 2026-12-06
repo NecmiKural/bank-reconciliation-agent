@@ -178,19 +178,37 @@ def stored_lines(conn: psycopg.Connection, run_id: str) -> dict[str, agent.LineR
     return {line_id: from_json(result) for line_id, result in rows}
 
 
+def agent_wall_ms(conn: psycopg.Connection, run_id: str) -> float:
+    """The agent wall time stored for a run (0 for a run that has not stored any line)."""
+    row = conn.execute(
+        "SELECT agent_wall_ms FROM runstate.run WHERE run_id = %s", [run_id]
+    ).fetchone()
+    return float(row[0]) if row else 0.0
+
+
 def record(
-    conn: psycopg.Connection, run_id: str, result: agent.LineResult, leaks: set[str]
+    conn: psycopg.Connection,
+    run_id: str,
+    result: agent.LineResult,
+    leaks: set[str],
+    base_ms: float = 0.0,
+    segment_ms: Callable[[], float] | None = None,
 ) -> None:
+    """Store one line and the segment wall time up to now, in one transaction.
+
+    Lines are stored from worker threads, so GREATEST keeps agent_wall_ms monotone.
+    """
     digests = sorted({digest(value) for value in leaks})
+    elapsed = base_ms + (segment_ms() if segment_ms is not None else 0.0)
     with conn.transaction():
         conn.execute(
             "INSERT INTO runstate.line (run_id, line_id, result) VALUES (%s, %s, %s)",
             [run_id, result.decision.line_id, Jsonb(to_json(result))],
         )
         conn.execute(
-            "UPDATE runstate.run SET leaks = ARRAY(SELECT DISTINCT unnest(leaks || %s::text[]))"
-            " WHERE run_id = %s",
-            [digests, run_id],
+            "UPDATE runstate.run SET leaks = ARRAY(SELECT DISTINCT unnest(leaks || %s::text[])),"
+            " agent_wall_ms = GREATEST(agent_wall_ms, %s) WHERE run_id = %s",
+            [digests, elapsed, run_id],
         )
 
 
@@ -199,20 +217,31 @@ def leaked(conn: psycopg.Connection, run_id: str) -> set[str]:
     return set(row[0]) if row else set()
 
 
-def finish(conn: psycopg.Connection, run_id: str, wall_ms: float) -> float:
-    """Mark the run done, add this segment's agent wall time and return the cumulative time.
+def finish(
+    conn: psycopg.Connection,
+    run_id: str,
+    base_ms: float,
+    wall_ms: float,
+    complete: bool,
+    attempted: bool,
+) -> float:
+    """Close a segment, add its agent wall time and return the cumulative time.
 
-    A run that is already done adds nothing, so re-summarizing it reports the stored total.
+    The run is marked done only when every open line is stored (complete); otherwise it stays
+    running, so recon run --resume accepts it and retries the lines that failed. A segment
+    that had no line left to decide (attempted false), such as re-summarizing a finished run,
+    adds no time.
 
-    NOTE: a crashed segment never finishes, so a resumed run reports only the wall time of
-    the segments that did finish. The upgrade path is recording a segment row per process
-    start, so a crashed segment's partial time can be included too.
+    NOTE: a dead segment keeps the time up to its last stored line and loses the time after
+    it. The upgrade path is a heartbeat that stores elapsed time on a timer.
     """
+    status = "done" if complete else "running"
+    added = base_ms + (wall_ms if attempted else 0.0)
     row = conn.execute(
-        "UPDATE runstate.run SET status = 'done', finished_at = now(),"
-        " agent_wall_ms = agent_wall_ms + CASE WHEN status = 'running' THEN %s ELSE 0 END"
+        "UPDATE runstate.run SET status = %s, agent_wall_ms = GREATEST(agent_wall_ms, %s),"
+        " finished_at = CASE WHEN %s = 'done' THEN now() ELSE finished_at END"
         " WHERE run_id = %s RETURNING agent_wall_ms",
-        [wall_ms, run_id],
+        [status, added, status, run_id],
     ).fetchone()
     return float(row[0])
 

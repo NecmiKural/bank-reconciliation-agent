@@ -1,8 +1,29 @@
-"""Shared fakes: a scripted OpenAI-compatible client, so agent tests never touch the network."""
+"""Shared fakes: a scripted OpenAI-compatible client, so agent tests never touch the network.
+
+Also a module-scoped Postgres connection for test modules that do not define their own.
+"""
 
 import json
+import os
 
+import psycopg
+import pytest
 from openai.types.chat import ChatCompletion
+
+from recon import db
+
+
+@pytest.fixture(scope="module")
+def conn():
+    """A connection for the module; skipped locally, and an error in CI, without Postgres."""
+    try:
+        c = db.connect()
+    except psycopg.OperationalError:
+        if os.environ.get("CI"):
+            raise
+        pytest.skip("Postgres not reachable; run `docker compose up -d --wait`")
+    yield c
+    c.close()
 
 
 def completion(

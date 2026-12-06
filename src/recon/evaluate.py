@@ -245,6 +245,11 @@ def _open_state(
     return {}
 
 
+def _segment_base(conn: Any, run_id: str, state: runstate.Durable | None) -> float:
+    """The agent wall time stored before this segment began (0 for a non durable run)."""
+    return runstate.agent_wall_ms(conn, run_id) if state is not None else 0.0
+
+
 def _per_line_results(
     open_lines: list[synth.BankLine],
     stored: dict[str, agent.LineResult],
@@ -256,6 +261,8 @@ def _per_line_results(
     run_id: str,
     lock: threading.Lock,
     leaks: set[str],
+    base_ms: float = 0.0,
+    segment_ms: Callable[[], float] | None = None,
     memory: memory_store.Scope | None = None,
 ) -> dict[str, agent.LineResult]:
     # NOTE: a line in flight when the run died was never stored, so it restarts from
@@ -267,7 +274,7 @@ def _per_line_results(
             return  # a resume retries the line instead of keeping the outage
         with lock:
             snapshot = set(leaks)
-        runstate.record(conn, run_id, result, snapshot)
+        runstate.record(conn, run_id, result, snapshot, base_ms, segment_ms)
 
     decided = reconcile_all(
         pending,
@@ -347,10 +354,11 @@ def _refuse_unsupported(
             raise ValueError(
                 "memory needs the per-line agent (arm direct, an OpenAI-compatible model)"
             )
-        # NOTE: a resumed run would read memory as it is now, which a review in between may
-        # have changed. The upgrade path is storing the scope's rows with the durable state.
-        if state is not None and state.resume:
-            raise ValueError("memory cannot be used with --resume")
+        # NOTE: durable state stores decision.memory per line, and a resume would read memory
+        # as it is now, which a review in between may have changed. The upgrade path is
+        # storing the scope's rows with the run state.
+        if state is not None:
+            raise ValueError("memory cannot be used with a durable run or --resume")
 
 
 def run_once(
@@ -378,7 +386,12 @@ def run_once(
         known = memory_store.known(conn, memory) if memory is not None else None
         open_lines = [line for line in dataset.lines if line.id not in decisions][:limit]
         stored = _open_state(conn, run_id, state, planted, leaks)
+        base_ms = _segment_base(conn, run_id, state)
         began = time.perf_counter()
+
+        def segment_ms() -> float:
+            return (time.perf_counter() - began) * 1000
+
         statement, rows = None, []
         if model.spec.api == "openai" and arm == "direct":
             results = _per_line_results(
@@ -392,13 +405,15 @@ def run_once(
                 run_id,
                 lock,
                 leaks,
+                base_ms,
+                segment_ms,
                 memory,
             )
         else:
             results, statement, rows = _statement_results(
                 open_lines, model, arm, statement_size, workers, database_url, defences
             )
-        wall_ms = round((time.perf_counter() - began) * 1000, 1)
+        wall_ms = round(segment_ms(), 1)
         decisions.update({line_id: r.decision for line_id, r in results.items()})
         verdicts = shadow_policy(dataset, decisions, defences.screen, known)
         db.queue(
@@ -408,7 +423,9 @@ def run_once(
             memory=(memory.business, memory.scope) if memory is not None else None,
         )
         if state is not None:
-            wall_ms = runstate.finish(conn, run_id, wall_ms)
+            complete = not any(is_provider_error(result) for result in results.values())
+            attempted = any(line.id not in stored for line in open_lines)
+            wall_ms = runstate.finish(conn, run_id, base_ms, wall_ms, complete, attempted)
     _write_trace(trace_dir, run_id, state, rows, results)
     return Run(decisions, verdicts, results, leaks, statement, wall_ms, rows)
 
@@ -817,6 +834,7 @@ def evaluate(
     arm: str = "direct",
     statement_size: str = "all",
     resume: str | None = None,
+    announce: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     check_arm(model_name, arm)
     spec = next(s for s in synth.SPECS if s.name == business)
@@ -829,6 +847,8 @@ def evaluate(
     base, stamp = _run_base(
         business, model_name, defences_name, shape, resume, is_durable, database_url
     )
+    if announce is not None:
+        announce(base)
     runs = []
     for k in range(repeats):
         salt = "" if k == 0 else f"repeat-{k}"

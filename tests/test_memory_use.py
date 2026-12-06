@@ -5,27 +5,13 @@ period is then loaded again so the rules and the search must read it.
 """
 
 import json
-import os
 from types import SimpleNamespace
 
-import psycopg
 import pytest
 
 from recon import db, evaluate, llm, memory, rules, runstate, synth, tools
 from recon.policy import AUTO_APPROVE_MAX_CENTS, Verdict
 from recon.score import Decision
-
-
-@pytest.fixture(scope="module")
-def conn():
-    try:
-        c = db.connect()
-    except psycopg.OperationalError:
-        if os.environ.get("CI"):
-            raise
-        pytest.skip("Postgres not reachable; run `docker compose up -d --wait`")
-    yield c
-    c.close()
 
 
 @pytest.fixture(scope="module")
@@ -164,7 +150,7 @@ def test_memory_is_refused_for_arms_that_cannot_carry_it():
         evaluate.run_once(dataset, deepseek, "x", trace_dir=None, arm="sandbox", memory=scope)
 
     config = evaluate.run_config(dataset, "deepseek-flash", "on", "direct", "all", None, "")
-    with pytest.raises(ValueError, match="memory cannot be used with --resume"):
+    with pytest.raises(ValueError, match="memory cannot be used with a durable run or --resume"):
         evaluate.run_once(
             dataset,
             deepseek,
@@ -175,5 +161,6 @@ def test_memory_is_refused_for_arms_that_cannot_carry_it():
         )
 
     assert evaluate._refuse_unsupported(deepseek, "direct", None, scope) is None
-    assert evaluate._refuse_unsupported(deepseek, "direct", runstate.Durable(config), scope) is None
+    with pytest.raises(ValueError, match="memory cannot be used with a durable run or --resume"):
+        evaluate._refuse_unsupported(deepseek, "direct", runstate.Durable(config), scope)
     assert evaluate._refuse_unsupported(deepseek, "sandbox", None, None) is None

@@ -182,6 +182,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     is_durable = _check_resume_durable(args)
     model = evaluate.make_model(llm.MODELS[args.model], args.mode, recorded)
     run_id = args.resume or _new_run_id(args)
+    print(f"run id: {run_id}", flush=True)
     defences = agent.DEFENCES[args.defences]
     state = _run_state(args, ds, is_durable, args.mode, recorded)
     run = evaluate.run_once(
@@ -198,6 +199,10 @@ def cmd_run(args: argparse.Namespace) -> None:
     _print_run(ds, run)
     summary, _ = evaluate.summarize(ds, run)
     print(json.dumps({"run_id": run_id, **summary}, indent=2))
+    errors = sum(evaluate.is_provider_error(result) for result in run.agent_results.values())
+    if errors:
+        hint = f"resume with: recon run --resume {run_id}" if state is not None else "run it again"
+        print(f"{errors} line(s) ended in a provider error; {hint}")
     print(f"review with: recon review list --run {run_id}")
 
 
@@ -208,6 +213,12 @@ def cmd_eval(args: argparse.Namespace) -> None:
     if args.memory is not None:
         raise SystemExit("--memory is only for --business C (the reviewer-memory experiment)")
     fill_defaults(args, _resume_config(args))
+    announced: list[str] = []
+
+    def announce(base: str) -> None:
+        announced.append(base)
+        print(f"base run id: {base}", flush=True)
+
     result = evaluate.evaluate(
         args.business,
         args.model,
@@ -220,10 +231,16 @@ def cmd_eval(args: argparse.Namespace) -> None:
         arm=args.arm,
         statement_size=args.statement_size,
         resume=args.resume,
+        announce=announce,
     )
     print(json.dumps(result["aggregate"], indent=2))
     if not result["valid"]:
-        raise SystemExit("provider errors made this run invalid; results were not saved")
+        hint = (
+            f"resume with: recon eval --resume {announced[0]}"
+            if evaluate.durable(llm.MODELS[args.model], args.arm)
+            else "rerun the eval; it cannot resume"
+        )
+        raise SystemExit(f"provider errors made this run invalid; results were not saved; {hint}")
     if args.save:
         print(f"wrote {evaluate.write(result, args.out, args.name)}")
 

@@ -211,3 +211,27 @@ Notable mistakes a coding agent made in this repository, and how they were caugh
 - **Proposed:** the 2026-12-04 entry on personal data in memory said the code checked only the raw payee. At 8dddebd it normalized the payee first and ran `redact` on the normalized text only, so personal data lost in normalization passed.
 - **How it was caught:** the owner's second review of the pull request.
 - **What changed:** the entry's title and proposal now describe the code as it was. The fix it records is unchanged.
+
+## 2026-12-06: a run that ended with provider errors could not be resumed
+
+- **Proposed:** `runstate.finish` marked every durable run done when its segment ended, and `recon run --resume` refuses a done run. A line that ended in a provider error is not stored, so a run with such lines was done with lines missing and no command could finish it.
+- **How it was caught:** the owner's second review of the pull request.
+- **What changed:** a run is marked done only when every open line is stored; otherwise it stays running and `recon run --resume` accepts it. `recon run` names the resume command when lines ended in a provider error. A test runs `recon run` with a client that fails two lines, then resumes it: the model is called once for each of those two lines and for no other, and the run ends done.
+
+## 2026-12-06: wall time after a crash covered only the last segment
+
+- **Proposed:** a segment added its agent wall time when it finished, so a segment that died added nothing and a resumed run reported only the segments that finished.
+- **How it was caught:** the owner's second review of the pull request.
+- **What changed:** each stored line also stores the segment's time so far on top of the time stored before the segment, so a dead segment keeps its time up to its last stored line; the time after it is lost (`NOTE:` in `runstate.finish`). A segment with no line left to decide adds nothing. Tests use a clock that gains about 1000 s per reading: a crashed replay keeps its time and the resume reports it plus the resumed segment, a repair segment adds exactly its time, and a second resume of a finished run, which would add at least 1000 s, adds nothing.
+
+## 2026-12-06: the run id was printed only at the end
+
+- **Proposed:** `recon run` printed its run id after the last line, and `recon eval` never printed its base run id, so a run that died left no id to resume with. The message for an invalid eval did not say how to resume it.
+- **How it was caught:** the owner's second review of the pull request.
+- **What changed:** `recon run` prints the run id and `recon eval` the base run id when the run starts, and the invalid-run message names `recon eval --resume <base run id>`, or says to rerun for an arm that cannot resume. Both ids are flushed, so a run killed with its output in a pipe still shows them; tests check the id of a killed `recon run` reached its pipe, the base run id is flushed before an eval runs, and both messages.
+
+## 2026-12-06: a durable run with memory on was accepted and could not be resumed
+
+- **Proposed:** `evaluate.run_once` refused memory only with `--resume`, so a durable run could start with memory on and then never be resumed. A test pinned that a durable run with memory was accepted.
+- **How it was caught:** the owner's second review of the pull request.
+- **What changed:** memory with any durable state is refused at the start, with a `NOTE:` naming the upgrade path (storing the scope's rows with the run state). The memory experiment passes no durable state. The test now expects the refusal.

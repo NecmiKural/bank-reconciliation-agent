@@ -1,8 +1,11 @@
 """A run that dies keeps the lines it decided, and resuming decides only the missing ones."""
 
 import argparse
+import io
+import itertools
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -153,6 +156,25 @@ class OneCallPerLine:
         return completion(tool_calls=[("escalate", {"reason": "cannot confirm an invoice"})])
 
 
+def use_client(monkeypatch, client) -> None:
+    """Serve the live model from a stub client."""
+    monkeypatch.setattr(
+        evaluate, "make_model", lambda spec, mode, cassette, salt="": llm.LLM(spec, client=client)
+    )
+
+
+def slow_clock(monkeypatch, step_s: float) -> None:
+    """Make evaluate's clock advance step_s seconds at every reading, so a segment looks long."""
+    readings = itertools.count(0.0, step_s)
+    monkeypatch.setattr(evaluate, "time", SimpleNamespace(perf_counter=lambda: next(readings)))
+
+
+def stored_wall(conn, run_id: str) -> float:
+    return conn.execute(
+        "SELECT agent_wall_ms FROM runstate.run WHERE run_id = %s", [run_id]
+    ).fetchone()[0]
+
+
 def open_batch(dataset, limit: int) -> list[str]:
     """The first open lines of a run, in the order run_once decides them."""
     open_ids = evaluate.open_line_ids(dataset)
@@ -215,17 +237,25 @@ def test_resume_refuses_a_different_question(tmp_path, conn):
     run_id = f"{base}-r0"
     dataset = synth.generate(synth.SPECS[0])
     config = evaluate.run_config(
-        dataset, record["model"], "on", "direct", "all", record["limit"], ""
+        dataset, record["model"], "on", "direct", "all", record["limit"], "", mode="replay"
     )
 
     with pytest.raises(runstate.ResumeRefused, match="prompt_sha"):
         runstate.resume(conn, run_id, replace(config, prompt_sha="different"))
     with pytest.raises(runstate.ResumeRefused, match="fingerprint"):
         runstate.resume(conn, run_id, replace(config, fingerprint="different"))
-    with pytest.raises(runstate.ResumeRefused, match="limit"):
+    with pytest.raises(
+        runstate.ResumeRefused, match=r"cannot resume: limit differ from the stored run"
+    ):
         runstate.resume(conn, run_id, replace(config, limit=1))
-    with pytest.raises(runstate.ResumeRefused, match="model"):
+    with pytest.raises(
+        runstate.ResumeRefused, match=r"cannot resume: model differ from the stored run"
+    ):
         runstate.resume(conn, run_id, replace(config, model="another-model"))
+    with pytest.raises(
+        runstate.ResumeRefused, match=r"cannot resume: arm differ from the stored run"
+    ):
+        runstate.resume(conn, run_id, replace(config, arm="sandbox"))
     # a non per-line arm is refused earlier, as not durable, whatever the stored question
     with pytest.raises(ValueError, match="--resume works only for the per-line agent"):
         replay(record, CASSETTE, arm="sandbox", resume=base)
@@ -257,14 +287,7 @@ def test_a_provider_error_is_not_stored_and_a_resume_retries_it(conn, monkeypatc
     assert len(batch) == limit
     failing = set(batch[:2])
 
-    def use(client):
-        monkeypatch.setattr(
-            evaluate,
-            "make_model",
-            lambda spec, mode, cassette, salt="": llm.LLM(spec, client=client),
-        )
-
-    use(OneCallPerLine(failing))
+    use_client(monkeypatch, OneCallPerLine(failing))
     first = evaluate.evaluate(
         "A", "deepseek-flash", 1, "live", None, limit, workers=1, trace_dir=None
     )
@@ -274,7 +297,7 @@ def test_a_provider_error_is_not_stored_and_a_resume_retries_it(conn, monkeypatc
     assert failing.isdisjoint(runstate.stored_lines(conn, f"{base}-r0"))
 
     resume_client = OneCallPerLine()
-    use(resume_client)
+    use_client(monkeypatch, resume_client)
     resumed = evaluate.evaluate(
         "A", "deepseek-flash", 1, "live", None, limit, workers=1, trace_dir=None, resume=base
     )
@@ -284,7 +307,86 @@ def test_a_provider_error_is_not_stored_and_a_resume_retries_it(conn, monkeypatc
     assert resumed["valid"]
 
 
-def test_resuming_a_finished_repeat_reports_its_stored_wall_time(tmp_path, conn):
+def test_a_run_with_provider_errors_stays_resumable_through_the_cli(
+    conn, monkeypatch, capsys, tmp_path
+):
+    monkeypatch.chdir(tmp_path)
+    dataset = synth.generate(synth.SPECS[0])
+    limit = 6
+    batch = open_batch(dataset, limit)
+    failing = set(batch[:2])
+
+    use_client(monkeypatch, OneCallPerLine(failing))
+    cli.main(["run", "--limit", str(limit), "--workers", "1"])
+    run_id = newest_run(conn)
+    printed = capsys.readouterr().out
+    assert printed.index(f"run id: {run_id}") < printed.index("{")
+    assert "2 line(s) ended in a provider error" in printed
+    assert f"recon run --resume {run_id}" in printed
+    status = conn.execute("SELECT status FROM runstate.run WHERE run_id = %s", [run_id]).fetchone()[
+        0
+    ]
+    assert status == "running"
+
+    resume_client = OneCallPerLine()
+    use_client(monkeypatch, resume_client)
+    cli.main(["run", "--resume", run_id, "--limit", str(limit), "--workers", "1"])
+    counts = Counter(resume_client.calls)
+    assert set(counts) == failing and set(counts.values()) == {1}
+    status = conn.execute("SELECT status FROM runstate.run WHERE run_id = %s", [run_id]).fetchone()[
+        0
+    ]
+    assert status == "done"
+
+
+def test_a_crashed_segment_keeps_the_wall_time_it_spent(tmp_path, conn, monkeypatch):
+    record = recording()
+    with monkeypatch.context() as slow:
+        slow_clock(slow, 1000.0)  # the crashed segment's clock gains 1000 s per reading
+        base = crashed_base(tmp_path, conn, record)
+    run_id = f"{base}-r0"
+    crashed = stored_wall(conn, run_id)
+    assert crashed >= 1_000_000  # the time up to its last stored line survived the crash
+
+    began = time.perf_counter()
+    resumed = replay(record, CASSETTE, resume=base)
+    segment_ms = (time.perf_counter() - began) * 1000
+    reported = resumed["runs"][0]["summary"]["agent_wall_ms"]
+    assert reported == stored_wall(conn, run_id)
+    assert crashed < reported < crashed + segment_ms
+
+
+def test_a_repair_segment_adds_its_wall_time(conn, monkeypatch):
+    dataset = synth.generate(synth.SPECS[0])
+    limit = 6
+    failing = set(open_batch(dataset, limit)[:2])
+
+    use_client(monkeypatch, OneCallPerLine(failing))
+    evaluate.evaluate("A", "deepseek-flash", 1, "live", None, limit, workers=1, trace_dir=None)
+    run_id = f"{newest_base(conn)}-r0"
+    failed_ms = stored_wall(conn, run_id)
+    assert failed_ms > 0
+
+    use_client(monkeypatch, OneCallPerLine())
+    slow_clock(monkeypatch, 1000.0004)  # the repair segment's clock gains 1000.0004 s per reading
+    resumed = evaluate.evaluate(
+        "A",
+        "deepseek-flash",
+        1,
+        "live",
+        None,
+        limit,
+        workers=1,
+        trace_dir=None,
+        resume=run_id.removesuffix("-r0"),
+    )
+    stored_ms = stored_wall(conn, run_id)
+    # two stored lines, then the segment's end at 3000.0012 s, kept to a tenth of a millisecond
+    assert stored_ms == failed_ms + 3_000_001.2
+    assert resumed["runs"][0]["summary"]["agent_wall_ms"] == stored_ms
+
+
+def test_resuming_a_finished_repeat_reports_its_stored_wall_time(tmp_path, conn, monkeypatch):
     record = recording()
     base = crashed_base(tmp_path, conn, record)
     run_id = f"{base}-r0"
@@ -302,7 +404,9 @@ def test_resuming_a_finished_repeat_reports_its_stored_wall_time(tmp_path, conn)
     assert resumed["runs"][0]["summary"]["agent_wall_ms"] == stored
     assert stored > known
 
-    again = replay(record, CASSETTE, resume=base)
+    with monkeypatch.context() as slow:
+        slow_clock(slow, 1000.0)  # any segment time would now add at least 1000 s
+        again = replay(record, CASSETTE, resume=base)
     assert again["runs"][0]["summary"]["agent_wall_ms"] == stored
     unchanged = conn.execute(
         "SELECT agent_wall_ms FROM runstate.run WHERE run_id = %s", [run_id]
@@ -337,9 +441,7 @@ def test_a_resumed_eval_finishes_one_repeat_and_summarizes_the_other(conn, monke
     assert 0 < len(stored) < limit
 
     client = OneCallPerLine()
-    monkeypatch.setattr(
-        evaluate, "make_model", lambda spec, mode, cassette, salt="": llm.LLM(spec, client=client)
-    )
+    use_client(monkeypatch, client)
     result = evaluate.evaluate(
         "A",
         "deepseek-flash",
@@ -442,7 +544,10 @@ def test_sigkill_then_resume_queues_the_recording(tmp_path, conn, monkeypatch, c
             "1",
         ],
         cwd=tmp_path,
-        env=os.environ.copy(),
+        # buffered like any pipe, so the run id survives the kill only if it was flushed
+        env={k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"},
+        stdout=subprocess.PIPE,
+        text=True,
     )
     run_id = None
     try:
@@ -475,6 +580,7 @@ def test_sigkill_then_resume_queues_the_recording(tmp_path, conn, monkeypatch, c
             proc.kill()
             proc.wait()
     assert run_id is not None
+    assert f"run id: {run_id}" in proc.stdout.read()
 
     monkeypatch.chdir(tmp_path)  # traces go to a scratch folder
     cli.main(
@@ -534,7 +640,7 @@ def test_resuming_a_finished_run_writes_its_trace_once(tmp_path, conn):
     assert resume_and_count() == first
 
 
-def test_cli_eval_resumes_and_saves_the_result(tmp_path, conn, monkeypatch):
+def test_cli_eval_resumes_and_saves_the_result(tmp_path, conn, monkeypatch, capsys):
     record = recording()
     base = crashed_base(tmp_path, conn, record)
     monkeypatch.chdir(tmp_path)  # traces go to a scratch folder
@@ -556,17 +662,57 @@ def test_cli_eval_resumes_and_saves_the_result(tmp_path, conn, monkeypatch):
             str(out),
         ]
     )
+    printed = capsys.readouterr().out
+    base_line = f"base run id: {base}"
+    assert base_line in printed
+    assert printed.index(base_line) < printed.index("{")
     (saved,) = out.glob("*.json")
     assert gate.check(json.loads(saved.read_text()), record) == []
 
 
-def test_cli_eval_refuses_to_save_an_invalid_result(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        evaluate, "evaluate", lambda *args, **kwargs: {"aggregate": {}, "valid": False}
-    )
-    with pytest.raises(SystemExit, match="not saved"):
-        cli.main(["eval", "--mode", "replay", "--out", str(tmp_path)])
+@pytest.mark.parametrize(
+    ("options", "hint"),
+    [
+        (["--mode", "replay"], "resume with: recon eval --resume base-123"),
+        (
+            ["--model", "claude-haiku-5-5", "--arm", "ptc", "--mode", "replay"],
+            "rerun the eval; it cannot resume",
+        ),
+    ],
+)
+def test_cli_eval_refuses_to_save_an_invalid_result(tmp_path, monkeypatch, options, hint):
+    def invalid(*args, **kwargs):
+        kwargs["announce"]("base-123")
+        return {"aggregate": {}, "valid": False}
+
+    monkeypatch.setattr(evaluate, "evaluate", invalid)
+    with pytest.raises(SystemExit, match=re.escape(f"results were not saved; {hint}") + "$"):
+        cli.main(["eval", *options, "--out", str(tmp_path)])
     assert not list(tmp_path.glob("*.json"))
+
+
+class PipeStdout(io.StringIO):
+    """Stdout as a pipe keeps it when the process dies: only what was flushed."""
+
+    def __init__(self):
+        super().__init__()
+        self.flushed = ""
+
+    def flush(self):
+        self.flushed = self.getvalue()
+
+
+def test_cli_eval_flushes_the_base_run_id_before_the_run(monkeypatch):
+    def dies(*args, **kwargs):
+        kwargs["announce"]("base-123")
+        raise RuntimeError("the run died")
+
+    monkeypatch.setattr(evaluate, "evaluate", dies)
+    out = PipeStdout()
+    monkeypatch.setattr(sys, "stdout", out)
+    with pytest.raises(RuntimeError, match="the run died"):
+        cli.main(["eval", "--mode", "replay", "--no-save"])
+    assert "base run id: base-123" in out.flushed
 
 
 class NoRunstate:
