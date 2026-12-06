@@ -15,7 +15,7 @@ from psycopg import sql
 from recon.policy import Verdict
 from recon.redact import redact
 from recon.score import Decision
-from recon.synth import FEE_TOLERANCE_CENTS, Dataset, payee_descriptor
+from recon.synth import FEE_TOLERANCE_CENTS, Dataset, normalize_name, payee_descriptor
 
 DEFAULT_URL = "postgresql://recon:recon@localhost:5433/recon"  # the compose.yaml service
 ROLES = ("recon_agent", "recon_reviewer")
@@ -489,10 +489,16 @@ def _memory_refusal(proposal: _Proposal, run_business: str | None) -> str | None
 
 
 def _memory_payee(conn: psycopg.Connection, line_id: str) -> str | None:
-    """The payee as memory stores it, or None when raw or normalized text holds personal data."""
+    """The payee as memory stores it, or None when its raw, normalized or cut text holds
+    personal data."""
     row = conn.execute("SELECT payee FROM ledger.bank_line WHERE id = %s", [line_id]).fetchone()
-    descriptor = payee_descriptor(row[0])
-    if redact(row[0]) != row[0] or redact(descriptor) != descriptor:
+    raw = row[0]
+    descriptor = payee_descriptor(raw)
+    # Dots or slashes in a phone number can defeat the patterns on the raw text, and the cut
+    # to 20 characters can drop the digits that match once they are normalized, so the full
+    # normalized text, before the cut, is checked as well.
+    normalized = normalize_name(raw)
+    if redact(raw) != raw or redact(normalized) != normalized or redact(descriptor) != descriptor:
         return None
     return descriptor
 

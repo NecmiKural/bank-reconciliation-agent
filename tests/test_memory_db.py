@@ -1,7 +1,6 @@
 """Reviewer memory against a real database: only a reviewer writes it, from verified columns."""
 
 import itertools
-import os
 
 import psycopg
 import pytest
@@ -10,18 +9,6 @@ from recon import cli, db, memory, runstate, synth, tools
 from recon.agent import LineResult
 from recon.policy import Verdict
 from recon.score import Decision
-
-
-@pytest.fixture(scope="module")
-def conn():
-    try:
-        c = db.connect()
-    except psycopg.OperationalError:
-        if os.environ.get("CI"):
-            raise
-        pytest.skip("Postgres not reachable; run `docker compose up -d --wait`")
-    yield c
-    c.close()
 
 
 @pytest.fixture
@@ -34,6 +21,7 @@ def ds(conn):
 @pytest.fixture
 def scopes(conn):
     made = []
+    lowest = conn.execute("SELECT coalesce(max(id), 0) FROM memory.payer").fetchone()[0]
 
     def make(name):
         scope = memory.Scope("A", name)
@@ -43,6 +31,31 @@ def scopes(conn):
     yield make
     for scope in made:
         memory.clear(conn, scope.business, scope.scope)
+    # A test may write a row of another business or scope to exercise a mismatch; remove it
+    # even if the test failed before its own clear.
+    conn.execute("DELETE FROM memory.payer WHERE id > %s", [lowest])
+
+
+@pytest.fixture
+def stored_run(conn):
+    """Insert a runstate.run row; delete it and its lines after the test."""
+    made = []
+
+    def add(run_id, business):
+        conn.execute(
+            "INSERT INTO runstate.run (run_id, business, fingerprint, model, prompt_sha,"
+            " defences, arm, statement_size, salt, mode)"
+            " VALUES (%s, %s, 'f', 'test', 'p', 'on', 'direct', 'all', 's', 'live')"
+            " ON CONFLICT (run_id) DO UPDATE SET business = EXCLUDED.business",
+            [run_id, business],
+        )
+        made.append(run_id)
+        return run_id
+
+    yield add
+    for run_id in made:
+        conn.execute("DELETE FROM runstate.line WHERE run_id = %s", [run_id])
+        conn.execute("DELETE FROM runstate.run WHERE run_id = %s", [run_id])
 
 
 def count(conn, table):
@@ -265,28 +278,29 @@ def test_a_proposal_memory_row_needs_a_memory_business(conn, ds):
         )
 
 
-def test_a_proposal_memory_business_must_match_its_run(conn, ds, scopes):
+def queue_under_run(conn, ds, scope, stored_run, run_id, business):
+    """Store a run of one business and queue an approval of a match that teaches the scope."""
+    stored_run(run_id, business)
+    return queue_match(conn, ds, scope, run_id)
+
+
+def test_a_proposal_memory_business_must_match_its_run(conn, ds, scopes, stored_run):
     scope = scopes("run-business")
-    label = first_match(ds)
     run_id = "run-business-check"
-    conn.execute(
-        "INSERT INTO runstate.run (run_id, business, fingerprint, model, prompt_sha, defences,"
-        " arm, statement_size, salt, mode)"
-        " VALUES (%s, 'B', 'f', 'test', 'p', 'on', 'direct', 'all', 's', 'live')"
-        " ON CONFLICT (run_id) DO UPDATE SET business = EXCLUDED.business",
-        [run_id],
-    )
-    db.queue(
-        conn,
-        run_id,
-        [(Decision(label.line_id, "match", label.invoice_ids), Verdict(False, "review"))],
-        memory=(scope.business, scope.scope),
-    )
-    (pid,) = conn.execute("SELECT id FROM queue.proposal WHERE run_id = %s", [run_id]).fetchone()
+    pid, _ = queue_under_run(conn, ds, scope, stored_run, run_id, "B")
     assert db.review(conn, pid, approve=True, actor="tester") == (
         "refused: the proposal memory business differs from its run"
     )
     assert memory.rows(conn, "A", scope.scope) == []
+
+
+def test_a_proposal_memory_business_matching_its_run_learns(conn, ds, scopes, stored_run):
+    scope = scopes("run-business-match")
+    run_id = "run-business-match"
+    pid, _ = queue_under_run(conn, ds, scope, stored_run, run_id, "A")
+    assert db.review(conn, pid, approve=True, actor="tester") == "learned"
+    (row,) = memory.rows(conn, "A", scope.scope)
+    assert row.status == "active"
 
 
 def test_resolve_settles_an_escalation_and_teaches_memory(conn, ds, scopes):
@@ -442,6 +456,8 @@ def test_approving_an_escalation_still_has_nothing_to_post(conn, ds, scopes):
         "jane.doe@example.co.nz",
         "+64 21 555 0199",
         "MR T WILLIAMS 0215550199",
+        "MR J.SMITH 021.555.0199",
+        "MR J.SMITH 021/555/0199",
         "SMITH J 02-0123-0456789-000",
     ],
 )
@@ -526,6 +542,36 @@ def test_a_refused_resolve_prints_no_resolved_line(conn, ds, scopes, capsys):
     with pytest.raises(ValueError, match="not an escalation"):
         cli.main(["review", "resolve", str(pid), "--invoices", label.invoice_ids[0]])
     assert "resolved" not in capsys.readouterr().out
+
+
+def test_a_refused_approve_prints_no_approved_line(conn, ds, scopes, capsys):
+    scope = scopes("cli-refused-approve")
+    pid, _ = queue_match(conn, ds, scope, "cli-refused-approve")
+    db.review(conn, pid, approve=True, actor="tester")
+    with pytest.raises(ValueError, match="already decided"):
+        cli.main(["review", "approve", str(pid)])
+    out = capsys.readouterr().out
+    assert "approved" not in out
+    assert "memory:" not in out
+
+
+def test_a_refused_reject_prints_no_rejected_line(conn, ds, scopes, capsys):
+    scope = scopes("cli-refused-reject")
+    label = first_match(ds)
+    run_id = "cli-refused-reject"
+    db.queue(
+        conn,
+        run_id,
+        [(Decision(label.line_id, "escalate"), Verdict(False, "review"))],
+        memory=(scope.business, scope.scope),
+    )
+    (pid,) = conn.execute("SELECT id FROM queue.proposal WHERE run_id = %s", [run_id]).fetchone()
+    db.review(conn, pid, approve=False, actor="tester")
+    with pytest.raises(ValueError, match="already decided"):
+        cli.main(["review", "reject", str(pid)])
+    out = capsys.readouterr().out
+    assert "rejected" not in out
+    assert "memory:" not in out
 
 
 def test_resolve_counts_what_a_part_paid_invoice_still_owes(conn, ds, scopes):

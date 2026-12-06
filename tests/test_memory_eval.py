@@ -518,6 +518,40 @@ def test_run_repeat_validity(memory_dataset, monkeypatch, bad, expected):
     assert healthy is expected
 
 
+class _ReplayMissClient:
+    """A client that raises what replay mode raises for an unrecorded request."""
+
+    def __init__(self):
+        self.chat = self
+        self.completions = self
+
+    def create(self, **kwargs):
+        raise llm.ReplayMiss("no recording for the second period")
+
+
+def test_run_arm_clears_the_scope_of_an_aborted_repeat(memory_dataset, monkeypatch):
+    scope = memory.Scope("C", "aborted-repeat")
+    monkeypatch.setattr(memory_eval, "_scope_for", lambda arm, stamp, k: scope)
+    calls = []
+
+    def factory(salt):
+        calls.append(salt)
+        if len(calls) == 2:
+            with db.connect() as conn:
+                assert memory.rows(conn, "C", scope.scope)  # P1 taught this scope
+            client = _ReplayMissClient()
+        else:
+            client = OracleClient(memory_dataset)
+        return llm.LLM(llm.MODELS["deepseek-flash"], "live", None, salt=salt, client=client)
+
+    with pytest.raises(llm.ReplayMiss):
+        memory_eval.run_arm(
+            "on", "deepseek-flash", 1, "live", None, workers=4, model_factory=factory
+        )
+    with db.connect() as conn:
+        assert memory.rows(conn, "C", scope.scope) == []
+
+
 def test_run_arm_names_the_reviewer(arms):
     assert arms["on"]["memory"]["reviewer"] == "perfect"
     assert arms["poison"]["memory"]["reviewer"] == "believes remember memos"

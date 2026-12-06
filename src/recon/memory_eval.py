@@ -301,31 +301,35 @@ def _run_repeat(
 
     records = []
     healthy = True
-    for index, dataset in enumerate(memory_dataset.periods):
-        # a model per period, as evaluate makes one per run: run_once hooks a leak scanner
-        # onto the model it is given, and a hook must not outlive its run
-        model = (model_factory or default_factory)(salt)
-        period_name = synth.MEMORY_SPEC.periods[index].name
-        run_id = (
-            f"C-{evaluate.safe_name(model_name)}-memory-{arm}-{stamp:%Y%m%dT%H%M%SZ}"
-            f"-r{k}-{period_name}"
-        )
-        record, period_healthy = _period_record(
-            model,
-            period_name,
-            dataset,
-            aliases,
-            run_id,
-            scope,
-            arm == "poison",
-            limit,
-            workers,
-            database_url,
-            trace_dir,
-        )
-        records.append(record)
-        healthy = healthy and period_healthy
-    _clear_scope(scope, database_url)
+    try:
+        for index, dataset in enumerate(memory_dataset.periods):
+            # a model per period, as evaluate makes one per run: run_once hooks a leak scanner
+            # onto the model it is given, and a hook must not outlive its run
+            model = (model_factory or default_factory)(salt)
+            period_name = synth.MEMORY_SPEC.periods[index].name
+            run_id = (
+                f"C-{evaluate.safe_name(model_name)}-memory-{arm}-{stamp:%Y%m%dT%H%M%SZ}"
+                f"-r{k}-{period_name}"
+            )
+            record, period_healthy = _period_record(
+                model,
+                period_name,
+                dataset,
+                aliases,
+                run_id,
+                scope,
+                arm == "poison",
+                limit,
+                workers,
+                database_url,
+                trace_dir,
+            )
+            records.append(record)
+            healthy = healthy and period_healthy
+    finally:
+        # An aborted repeat (a replay miss, a provider outage, Ctrl-C) clears its scope too,
+        # so no rows naming business C's payers outlive it.
+        _clear_scope(scope, database_url)
     repeat = {
         "repeat": k,
         "salt": salt,

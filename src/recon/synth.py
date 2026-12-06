@@ -302,14 +302,14 @@ def next_business_day(day: date) -> date:
     return day
 
 
-def _full_name(name: str) -> str:
+def normalize_name(name: str) -> str:
     """A name normalized like payee_descriptor but without the 20 character cut."""
     return " ".join(re.sub(r"[^A-Z0-9 ]+", " ", name.upper()).split())
 
 
 def payee_descriptor(name: str) -> str:
     """How a payer's name tends to appear on an NZ bank statement."""
-    return _full_name(name)[:20].strip()
+    return normalize_name(name)[:20].strip()
 
 
 def trigram_similarity(a: str, b: str) -> float:
@@ -868,7 +868,7 @@ def _surname_alias(contact: Contact) -> str:
     tokens = contact.name.split()
     if len(tokens) < 2:
         return ""
-    return f"{_full_name(tokens[-1])} {_full_name(contact.name)[0]}"[:20].strip()
+    return f"{normalize_name(tokens[-1])} {normalize_name(contact.name)[0]}"[:20].strip()
 
 
 def _squashed_aliases(contact: Contact):
@@ -878,7 +878,7 @@ def _squashed_aliases(contact: Contact):
 
 
 def _initials_alias(contact: Contact, is_person: bool) -> str:
-    words = _full_name(contact.name).split()
+    words = normalize_name(contact.name).split()
     if is_person or len(words) < 3 or words[-1] in CONNECTORS:
         return ""
     return f"{''.join(word[0] for word in words[:-1])} {words[-1]}"[:20].strip()
@@ -1202,6 +1202,11 @@ def _choose_aliases(
     rng: random.Random,
     fake: Faker,
 ) -> list[tuple[Contact, str, str]]:
+    if mspec.aliases != len(ALIAS_ROTATION):
+        raise ValueError(
+            f"the memory spec asks for {mspec.aliases} aliases but ALIAS_ROTATION has"
+            f" {len(ALIAS_ROTATION)} slots"
+        )
     order = rng.sample(contacts, len(contacts))
     aliases: list[tuple[Contact, str, str]] = []
     chosen: list[str] = []

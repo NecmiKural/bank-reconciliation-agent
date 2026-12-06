@@ -235,3 +235,27 @@ Notable mistakes a coding agent made in this repository, and how they were caugh
 - **Proposed:** `evaluate.run_once` refused memory only with `--resume`, so a durable run could start with memory on and then never be resumed. A test pinned that a durable run with memory was accepted.
 - **How it was caught:** the owner's second review of the pull request.
 - **What changed:** memory with any durable state is refused at the start, with a `NOTE:` naming the upgrade path (storing the scope's rows with the run state). The memory experiment passes no durable state. The test now expects the refusal.
+
+## 2026-12-06: memory missed personal data the cut and the punctuation hid
+
+- **Proposed:** the payee check ran `redact` on the raw payee and on the stored form, cut to 20 characters. In `MR J.SMITH 021.555.0199` the dots defeat the phone pattern on the raw text, and the cut drops the digits that match once they are normalized, so the payee would have been remembered.
+- **How it was caught:** the owner's second review of the pull request.
+- **What changed:** the full normalized text, before the cut, is checked as well (`synth.normalize_name`, formerly the private `_full_name`). Tests refuse the payee with dots and with slashes.
+
+## 2026-12-06: an aborted experiment repeat left its memory scope behind
+
+- **Proposed:** a repeat of the memory experiment cleared its scope only after its last period, so a replay miss or a provider outage mid-repeat left rows naming business C's payers in the database.
+- **How it was caught:** the owner's second review of the pull request.
+- **What changed:** the periods run inside `try`/`finally` and the scope is cleared on every exit. A test aborts a repeat in its second period with a replay miss and finds the scope empty.
+
+## 2026-12-06: a memory spec with another alias count was cut silently
+
+- **Proposed:** the generator took `ALIAS_ROTATION[: mspec.aliases]`, so a spec asking for fewer aliases than the rotation's slots dropped kinds without a word, and one asking for more got fewer than it asked for.
+- **How it was caught:** the owner's second review of the pull request.
+- **What changed:** `_choose_aliases` raises when the count differs from the rotation's length. A test asks for one alias fewer and one more.
+
+## 2026-12-06: tests the first review asked for were missing
+
+- **Proposed:** after the first review there was no test that a refused approve or reject prints no decision line, rows a test wrote under another business, scope or run outlived it because `db.reset` keeps `runstate` and `memory`, the accepting path of the run-business check had no test, and the limit, model and arm refusals matched only the field name.
+- **How it was caught:** the owner's second review of the pull request.
+- **What changed:** refused approve and reject tests check no decision or memory line is printed; fixtures in `tests/test_memory_db.py` delete the `runstate.run` and `runstate.line` rows and every memory row a test wrote; a test approves a proposal whose memory business matches its run and finds the row learned; the refusals match the whole `ResumeRefused` message.

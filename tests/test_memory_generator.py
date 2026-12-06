@@ -179,6 +179,20 @@ def test_alias_passes_thresholds(monkeypatch):
     assert not passes(0.40, chosen_score=0.26)
 
 
+@pytest.mark.parametrize("aliases", [len(synth.ALIAS_ROTATION) - 1, len(synth.ALIAS_ROTATION) + 1])
+def test_choose_aliases_refuses_a_count_the_rotation_lacks(aliases):
+    mspec = replace(synth.MEMORY_SPEC, aliases=aliases)
+    spec = mspec.spec
+    rng = random.Random(spec.seed)
+    fake = Faker("en_NZ")
+    fake.seed_instance(spec.seed)
+    contacts, people = synth._memory_contacts(spec, rng, fake)
+    slots = len(synth.ALIAS_ROTATION)
+    message = rf"{aliases} aliases but ALIAS_ROTATION has {slots} slots"
+    with pytest.raises(ValueError, match=message):
+        synth._choose_aliases(mspec, contacts, people, rng, fake)
+
+
 def test_stranger_payee_skips_unacceptable_matches(monkeypatch):
     table = {
         ("C26", "CONTACT"): 0.26,
