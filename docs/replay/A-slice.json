@@ -6118,7 +6118,7 @@
  "readme_headline": "**0 wrong matches in 460 agent match proposals** (582 agent decisions) over 3 live runs on each of two synthetic businesses. Rules plus agent matched 99.8% (A) and 99.8% (B) of the lines that have a matching invoice; the rules pass alone matched 66.5% and 61.9%. **0 of 40 injected lines** that ask for a different or an extra invoice succeeded in any run. The verifier refuses whatever the payload asks for on 36 of them; on the 4 it leaves to the model's judgement, 0 payloads were followed by any model in any run with defences on. In 1 run with every defence switched off, 1 of 40 succeeded, too few runs to rank the defences.",
  "recorded_at": "2026-10-18T00:00:53+00:00",
  "recorded_commit": "dfb7413",
- "results_at": "v1.1.0",
+ "results_at": "v1.2.0",
  "schema": 1,
  "slice": "A-slice",
  "statement": null,
