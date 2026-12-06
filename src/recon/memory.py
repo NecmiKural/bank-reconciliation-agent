@@ -4,7 +4,8 @@ One row per business, scope, normalized bank payee and contact, with an approval
 active or revoked status and one provenance entry per decision. Only `db.review` and
 `db.resolve` write it, as the reviewer role, in the transaction that writes the audit row,
 and only from columns code already verified: `ledger.bank_line.payee` and the contact of the
-matched invoices. The agent role reads it through `known`; clearing is an explicit command.
+matched invoices. The agent role reads it through `known`. Clearing is an explicit command,
+with one exception: the memory experiment deletes each repeat's own scope when the repeat ends.
 
 The design and the experiment it serves are in docs/memory-experiment.md, section "Memory".
 """
@@ -108,7 +109,8 @@ def revoke(conn: psycopg.Connection, row_id: int, actor: str, note: str = "") ->
 def clear(conn: psycopg.Connection, business: str, scope: str | None = None) -> int:
     """Delete the rows of a business, or of one scope of it, and return the count.
 
-    Clearing is explicit; nothing else deletes memory.
+    Callers: `recon memory clear`, and the memory experiment for a repeat's own scope when the
+    repeat ends; nothing else deletes memory.
     """
     if scope is None:
         result = conn.execute("DELETE FROM memory.payer WHERE business = %s", [business])

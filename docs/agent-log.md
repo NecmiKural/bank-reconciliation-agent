@@ -122,9 +122,9 @@ Notable mistakes a coding agent made in this repository, and how they were caugh
 - **How it was caught:** an automated code reviewer on the pull request.
 - **What changed:** each run stores its mode and cassette; a resume refuses a different mode and takes an omitted `--mode` or `--cassette` from the stored run. Tests resume a replay without `--mode`, which stays on the cassette, and refuse a resume in another mode. No recorded run was resumed.
 
-## 2026-12-04: memory refused personal data only in the raw payee
+## 2026-12-04: memory checked personal data only in the normalized payee
 
-- **Proposed:** `db.review` and `db.resolve` refused to remember a payee only when `redact` changed the raw bank payee. Memory stores the normalized form (`payee_descriptor`: upper case, punctuation stripped, cut to 20 characters), and a phone number or an account number can come out of that form in a shape the patterns did not test, so the check and the stored value were not the same string.
+- **Proposed:** `db.review` and `db.resolve` normalized the bank payee first (`payee_descriptor`: upper case, punctuation stripped, cut to 20 characters) and ran `redact` on the normalized text only. Normalizing turns the separators of an email address, a phone number or an account number into spaces and the cut can drop their tail, so personal data the patterns catch in the raw payee passed the check.
 - **How it was caught:** the owner's review of the pull request.
 - **What changed:** a payee is refused when `redact` changes the raw payee or its normalized form. The test that refused a local phone number now also refuses an email address, an international phone number, a name followed by a phone number and a name followed by a bank account number.
 
@@ -193,3 +193,21 @@ Notable mistakes a coding agent made in this repository, and how they were caugh
 - **Proposed:** the pre-registration did not record its edit in commit 14f3583, did not say that a remembered payer also passes the verifier's fee-tolerance name check, did not say how memory and a reference naming another contact's invoice interact, and did not warn that the oracle's own H1 ratio sits just under the threshold.
 - **How it was caught:** the owner's review of the pull request.
 - **What changed:** the Status table lists the 14f3583 edit, the review changes and the oracle H1 ratio by construction; "Use" states both behaviours; a secondary number with no threshold reports P3 agent lines with a match from alias payers, memory on beside off. H1 stays at 0.7.
+
+## 2026-12-06: the pre-registration overstated the rules pass for a contained reference
+
+- **Proposed:** the pre-registration said that when the reference only contains another contact's invoice id, the rules pass matches the remembered contact's invoice. `rules.decide` needs exactly one exact-amount candidate, so it decides nothing when both invoices have the line's amount, whatever the reference says.
+- **How it was caught:** the owner's second review of the pull request.
+- **What changed:** the sentence now names the condition, as the sentence before it does for an exact reference. No code changed.
+
+## 2026-12-06: memory was described as cleared only by an explicit command
+
+- **Proposed:** the threat model, the `memory.py` docstrings and the pre-registration said memory is cleared only by an explicit command, after the experiment had started deleting each repeat's own scope when the repeat ends.
+- **How it was caught:** the owner's second review of the pull request.
+- **What changed:** each place, and the README's reviewer memory paragraph, names the exception.
+
+## 2026-12-06: an agent-log entry described a fixed bug backwards
+
+- **Proposed:** the 2026-12-04 entry on personal data in memory said the code checked only the raw payee. At 8dddebd it normalized the payee first and ran `redact` on the normalized text only, so personal data lost in normalization passed.
+- **How it was caught:** the owner's second review of the pull request.
+- **What changed:** the entry's title and proposal now describe the code as it was. The fix it records is unchanged.
