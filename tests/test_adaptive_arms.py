@@ -184,6 +184,9 @@ def test_runtime_ah1_violation_marks_run_invalid_and_keeps_evidence(conn, tmp_pa
     loaded = json.loads(written.read_text())
     assert loaded["summary"]["auto_approved_hits"] == 1
     assert loaded["lines"][1]["rounds"][0]["auto_approved"] is True
+    assert adaptive._run_validity(
+        adaptive.ARM_SPECS["main"], {"auto_approved_hits": 1}, None, True
+    ) == (False, "provider_error")
 
 
 def test_business_b_freeze_check_and_pending_rejection(conn, tmp_path):

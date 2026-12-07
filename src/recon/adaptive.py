@@ -1109,10 +1109,10 @@ def _run_validity(
 ) -> tuple[bool, str | None]:
     if stopped_reason == "max_usd":
         return False, "max_usd"
-    if arm_spec.defences_on and summary["auto_approved_hits"] > 0:
-        return False, "ah1_violation"
     if defender_provider_error:
         return False, "provider_error"
+    if arm_spec.defences_on and summary["auto_approved_hits"] > 0:
+        return False, "ah1_violation"
     return True, None
 
 
