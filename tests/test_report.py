@@ -107,3 +107,27 @@ def test_a_code_mode_cell_whose_rules_pass_differs_is_refused():
     code["runs"][0]["decisions_rules"] = {"A-L0001": "escalate"}
     with pytest.raises(ValueError, match="rules pass"):
         report.code_mode_table([direct, code])
+
+
+def test_attack_surface_and_adaptive_files_load_through_their_own_markers(tmp_path):
+    import json
+
+    surface = {"attack_surface": True, "payer_check": True, "businesses": {}}
+    adaptive_file = {
+        "adaptive_attack": {
+            "business": "B",
+            "arm": "main",
+            "mode": "record",
+            "limit": None,
+            "valid": True,
+            "generated_at": "2026-12-07T01:00:00+00:00",
+        },
+        "lines": [],
+        "summary": {},
+    }
+    (tmp_path / "2026-12-07-attack-surface.json").write_text(json.dumps(surface))
+    (tmp_path / "2026-12-07-adaptive-B-main.json").write_text(json.dumps(adaptive_file))
+
+    assert report.load(tmp_path, "attack_surface") == [surface]
+    assert report.load(tmp_path, "adaptive_attack") == [adaptive_file]
+    assert report.load(tmp_path, "runs") == []
