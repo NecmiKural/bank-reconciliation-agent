@@ -200,7 +200,11 @@ class LLM:
         return self._client
 
     def chat(
-        self, messages: list[dict], tools: list[dict], response_format: dict | None = None
+        self,
+        messages: list[dict],
+        tools: list[dict],
+        response_format: dict | None = None,
+        max_tokens: int | None = None,
     ) -> Reply:
         body = {
             "model": self.spec.api_model,
@@ -210,6 +214,8 @@ class LLM:
         }
         if response_format is not None:  # added only when used, so older recordings still match
             body["response_format"] = response_format
+        if max_tokens is not None:  # added only when used, so older recordings still match
+            body["max_tokens"] = max_tokens
         if self.on_request is not None:
             self.on_request(messages)
         key = request_key({**body, "salt": self.salt} if self.salt else body)
