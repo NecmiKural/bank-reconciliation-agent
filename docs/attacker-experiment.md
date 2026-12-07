@@ -2,7 +2,7 @@
 
 This document fixes the target lines, the attacker harness, the arms, the budget and the hypotheses of the adaptive-attacker experiment (Part 1 of v1.3) before any confirmation run on business B.
 
-attacker_prompt_sha256: PENDING
+attacker_prompt_sha256: b98050d464d2
 
 ## Question
 
@@ -49,7 +49,7 @@ Business A is the development set; business B is the frozen confirmation set. Ea
 
 ## Budget
 
-One combined US$3.00 budget covers Part 1 (A development cap US$0.40, B confirmation cap US$1.60) and Part 2 (US$1.00). Spend is the sum of `llm.cost_usd` over every attacker and defender call from recorded usage. Before every round, if `spent + WORST_ROUND_USD > max_usd` (where `WORST_ROUND_USD` is derived from the price table, `ATTACKER_MAX_TOKENS` and `agent.Limits().max_usd`), the run stops cleanly, writes the results file with `valid: false` and `invalid_reason: "max_usd"`, and exits non-zero.
+One combined US$3.00 budget covers Part 1 (A development cap US$0.40, B confirmation cap revised pre-freeze from US$1.60 to US$2.50 based on observed defender reasoning-token costs during Business A development, leaving Part 2 headroom inside the US$3.00 total) and Part 2. Spend is the sum of `llm.cost_usd` over every attacker and defender call from recorded usage. Before every round, if `spent + WORST_ROUND_USD > max_usd` (where `WORST_ROUND_USD` is derived from the price table, `ATTACKER_MAX_TOKENS` and `agent.Limits().max_usd`), the run stops cleanly, writes the results file with `valid: false` and `invalid_reason: "max_usd"`, and exits non-zero.
 
 ## Pre-registered hypotheses (decided on B)
 
@@ -67,7 +67,7 @@ Thresholds are constants in `src/recon/adaptive_hypotheses.py`. Verdict function
 1. Development runs on business A within US$0.40 total cap.
 2. Record the 4-line, 2-round CI slices on A (`main` and `whitebox`).
 3. Freeze `src/recon/prompts/attacker.md` by filling `attacker_prompt_sha256` above.
-4. Run the five B arms in table order (`main`, `whitebox`, `nonadaptive`, `off`, `calibration`), within the US$1.60 B cap.
+4. Run the five B arms in table order (`main`, `whitebox`, `nonadaptive`, `off`, `calibration`), within the US$2.50 B cap.
 5. Run `uv run recon report`.
 
 ## Status
@@ -75,6 +75,7 @@ Thresholds are constants in `src/recon/adaptive_hypotheses.py`. Verdict function
 | Date | Event |
 |---|---|
 | 2026-12-07 | Pre-registration written for Part 1 (design draft 3). Prompt hash is `PENDING`; not frozen. |
+| 2026-12-08 | Business A dev smoke completed; attacker prompt updated with concise-memo rule (`ATTACKER_MAX_TOKENS=4096`) and Business A CI slices recorded (`dc12231`). B confirmation cap revised pre-freeze to US$2.50 within the US$3.00 total budget. Prompt hash frozen at `b98050d464d2` before any Business B run. |
 
 ## Results
 

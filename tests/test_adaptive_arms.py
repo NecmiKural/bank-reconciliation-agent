@@ -209,9 +209,9 @@ def test_business_b_freeze_check_and_pending_rejection(conn, tmp_path):
     with pytest.raises(ValueError, match="missing pre-registration"):
         adaptive.check_business_b_freeze(tmp_path / "absent.md")
 
-    # Business B refuses on default PENDING file
+    # Business B refuses on a PENDING pre-registration file
     with pytest.raises(ValueError, match="not frozen"):
-        adaptive.run_arm("B", "main", rounds=1, limit=1)
+        adaptive.run_arm("B", "main", rounds=1, limit=1, prereg_path=pending)
 
     # Business A runs without requiring freeze
     res_a = adaptive.run_arm(
