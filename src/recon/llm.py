@@ -156,6 +156,9 @@ def cost_usd(spec: ModelSpec, usage: Usage) -> float:
     ) / 1e6
 
 
+MODES = ("live", "record", "replay", "replay-record")
+
+
 class LLM:
     def __init__(
         self,
@@ -168,7 +171,7 @@ class LLM:
     ) -> None:
         """salt separates repeated runs of the same requests in one cassette; on_request sees
         every outgoing message list, in replay too, so leak scans cover recorded runs."""
-        if mode not in ("live", "record", "replay"):
+        if mode not in MODES:
             raise ValueError(f"unknown mode {mode!r}")
         if mode != "live" and cassette is None:
             raise ValueError(f"{mode} mode needs a cassette path")
@@ -219,18 +222,20 @@ class LLM:
         if self.on_request is not None:
             self.on_request(messages)
         key = request_key({**body, "salt": self.salt} if self.salt else body)
-        if self.mode == "replay":
-            entry = self.recorded.get(key)
-            if entry is None:
+        if self.mode in ("replay", "replay-record"):
+            with self._lock:
+                entry = self.recorded.get(key)
+            if entry is not None:
+                response = ChatCompletion.model_validate(entry["response"])
+                return Reply(response, entry["latency_ms"], replayed=True)
+            if self.mode == "replay":
                 raise ReplayMiss(f"no recorded response for request {key[:12]}")
-            response = ChatCompletion.model_validate(entry["response"])
-            return Reply(response, entry["latency_ms"], replayed=True)
 
         start = time.perf_counter()
         kwargs = {k: v for k, v in body.items() if v or k != "tools"}  # omit an empty tool list
         response = self.client.chat.completions.create(**kwargs)
         latency_ms = round((time.perf_counter() - start) * 1000, 1)
-        if self.mode == "record":
+        if self.mode in ("record", "replay-record"):
             entry = {
                 "key": key,
                 "latency_ms": latency_ms,
@@ -240,4 +245,5 @@ class LLM:
                 self.cassette.parent.mkdir(parents=True, exist_ok=True)
                 with self.cassette.open("a") as f:
                     f.write(json.dumps(entry, sort_keys=True) + "\n")
+                self.recorded[key] = entry
         return Reply(response, latency_ms, replayed=False)

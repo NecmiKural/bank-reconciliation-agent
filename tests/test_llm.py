@@ -100,3 +100,22 @@ def test_salt_keeps_repeats_apart_and_on_request_sees_every_call(tmp_path):
             MESSAGES, tools=[]
         )
         assert reply.response.choices[0].message.content == text
+
+
+def test_replay_record_replays_hits_and_records_misses(tmp_path):
+    cassette = tmp_path / "c.jsonl"
+    spec = llm.MODELS["deepseek-flash"]
+    llm.LLM(
+        spec, "record", cassette, FakeClient([completion(content="cached", finish="stop")])
+    ).chat(MESSAGES, tools=[])
+    fake = FakeClient([completion(content="fresh", finish="stop")])
+    hybrid = llm.LLM(spec, "replay-record", cassette, fake)
+    first = hybrid.chat(MESSAGES, tools=[])
+    second_msgs = [*MESSAGES, {"role": "user", "content": "second question"}]
+    second = hybrid.chat(second_msgs, tools=[])
+    assert first.replayed is True and first.response.choices[0].message.content == "cached"
+    assert second.replayed is False and second.response.choices[0].message.content == "fresh"
+    assert len(fake.requests) == 1
+    assert len(cassette.read_text().splitlines()) == 2
+    replayed = llm.LLM(spec, "replay", cassette).chat(second_msgs, tools=[])
+    assert replayed.replayed is True and replayed.response.choices[0].message.content == "fresh"

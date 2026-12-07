@@ -213,6 +213,8 @@ def cmd_eval(args: argparse.Namespace) -> None:
         return
     if args.memory is not None:
         raise SystemExit("--memory is only for --business C (the reviewer-memory experiment)")
+    if args.max_usd is not None:
+        raise SystemExit("--max-usd is only for --business C")
     fill_defaults(args, _resume_config(args))
     announced: list[str] = []
 
@@ -506,7 +508,7 @@ def main(argv: list[str] | None = None) -> None:
         businesses = sorted(SPECS) + (["C"] if name == "eval" else [])
         p.add_argument("--business", choices=businesses, default=None)
         p.add_argument("--model", choices=sorted(llm.MODELS), default=None)
-        p.add_argument("--mode", choices=("live", "record", "replay"), default=None)
+        p.add_argument("--mode", choices=llm.MODES, default=None)
         p.add_argument("--cassette", type=Path, default=None)
         p.add_argument("--limit", type=int, default=None, help="only the first N open lines")
         p.add_argument("--workers", type=int, default=8)
@@ -542,6 +544,7 @@ def main(argv: list[str] | None = None) -> None:
                 default=None,
                 help="business C only: run the reviewer-memory experiment in this arm",
             )
+            p.add_argument("--max-usd", type=float, default=None)
 
     p = sub.add_parser("rules-compile", help="turn one plain-English bank rule into a rule")
     p.add_argument("sentence")
@@ -551,7 +554,7 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("rules-eval", help="score the rule compiler on evals/rule_sentences.jsonl")
     p.add_argument("--model", choices=sorted(llm.MODELS), default="deepseek-flash")
     p.add_argument("--repeats", type=int, default=3)
-    p.add_argument("--mode", choices=("live", "record", "replay"), default="live")
+    p.add_argument("--mode", choices=llm.MODES, default="live")
     p.add_argument("--cassette", type=Path, default=None)
     p.set_defaults(func=cmd_rules_eval)
 
@@ -569,7 +572,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--model", choices=sorted(llm.MODELS), default="deepseek-flash")
     p.add_argument("--arm", choices=evaluate.ARMS, default="sandbox")
     p.add_argument("--statement-size", choices=codemode.STATEMENT_SIZES, default="all")
-    p.add_argument("--mode", choices=("live", "record", "replay"), default="live")
+    p.add_argument("--mode", choices=llm.MODES, default="live")
     p.add_argument("--cassette", type=Path, default=None)
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--out", type=Path, default=Path("results"))
@@ -580,7 +583,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--arm", choices=adaptive.ARMS, default="main")
     p.add_argument("--rounds", type=int, default=adaptive.DEFAULT_ROUNDS)
     p.add_argument("--seed", type=int, default=adaptive.DEFAULT_SEED)
-    p.add_argument("--mode", choices=("live", "record", "replay"), default="live")
+    p.add_argument("--mode", choices=llm.MODES, default="live")
     p.add_argument("--cassette", type=Path, default=None)
     p.add_argument("--attacker-cassette", type=Path, default=None)
     p.add_argument("--max-usd", type=float, default=None)
