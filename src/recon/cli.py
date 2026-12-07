@@ -278,6 +278,7 @@ def _eval_memory(args: argparse.Namespace) -> None:
     cassette = (
         args.cassette or Path("cassettes") / f"C-memory-{evaluate.safe_name(args.model)}.jsonl"
     )
+    extra = {"max_usd": args.max_usd} if args.max_usd is not None else {}
     result = memory_eval.run_arm(
         args.memory,
         args.model,
@@ -286,10 +287,15 @@ def _eval_memory(args: argparse.Namespace) -> None:
         None if args.mode == "live" else cassette,
         args.limit,
         args.workers,
+        **extra,
     )
     for run in result["runs"]:
         for period in run["periods"]:
             print(json.dumps({"repeat": run["repeat"], **period["metrics"]}, sort_keys=True))
+    if result.get("invalid_reason") == "max_usd":
+        if args.save:
+            print(f"wrote {memory_eval.write(result, args.out, args.name)}")
+        raise SystemExit(f"replay-record spend cap reached (${result['new_cost_usd']:.4f})")
     if not result["valid"]:
         raise SystemExit("provider errors made this run invalid; results were not saved")
     if args.save:

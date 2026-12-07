@@ -655,10 +655,10 @@ def _check_memory_sources(ordered: dict[str, dict], expected: str) -> None:
 
 
 def _memory_cell(result: dict) -> bool:
-    """One full, valid, live or recorded memory run of the primary model."""
+    """One full, valid, live, record or replay-record memory run of the primary model."""
     return (
         result["model"] == PRIMARY_MODEL
-        and result["mode"] in ("live", "record")
+        and result["mode"] in ("live", "record", "replay-record")
         and result["limit"] is None
         and result["valid"]
     )

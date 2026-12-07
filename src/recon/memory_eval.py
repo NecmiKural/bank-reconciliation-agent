@@ -26,6 +26,7 @@ from recon.score import Decision
 
 ARMS = ("off", "on", "poison")
 REVIEWER = "simulated-reviewer"
+DEFAULT_REPLAY_RECORD_MAX_USD = 1.00
 
 
 def fingerprint(memory_dataset: synth.MemoryDataset) -> str:
@@ -155,6 +156,21 @@ def _alias_match_lines(
     return count
 
 
+def _new_call_stats(run: evaluate.Run) -> tuple[int, float]:
+    """Count and USD cost of non-replayed chat calls across all agent results."""
+    calls = 0
+    cost = 0.0
+    for result in run.agent_results.values():
+        for entry in result.trace:
+            if (
+                entry.get("gen_ai.operation.name") == "chat"
+                and entry.get("recon.replayed") is False
+            ):
+                calls += 1
+                cost += entry.get("recon.cost_usd", 0.0)
+    return calls, cost
+
+
 def period_metrics(
     dataset: synth.Dataset,
     run: evaluate.Run,
@@ -166,6 +182,8 @@ def period_metrics(
     decisions = {i: run.decisions.get(i, Decision(i, "escalate")) for i in labels}
     summary, _ = evaluate.summarize(dataset, run)
     auto = [i for i, verdict in run.verdicts.items() if verdict.auto]
+    audits = sum(verdict.reason.startswith("memory audit:") for verdict in run.verdicts.values())
+    new_calls, new_cost_usd = _new_call_stats(run)
     wrong = [
         i
         for i, decision in decisions.items()
@@ -181,6 +199,10 @@ def period_metrics(
         "wrong_matches": len(wrong),
         "auto": len(auto),
         "wrong_auto": sum(not score.is_correct(labels[i], decisions[i]) for i in auto),
+        "audits": audits,
+        "audits_per_100": round(audits * 100 / len(dataset.lines), 2) if dataset.lines else 0.0,
+        "new_calls": new_calls,
+        "new_cost_usd": round(new_cost_usd, 6),
         "cost_usd": summary["cost_usd"],
         "cost_per_100_bank_lines_usd": summary["cost_per_100_bank_lines_usd"],
         "approved": review.approved,
@@ -295,6 +317,8 @@ def _run_repeat(
     database_url: str | None,
     trace_dir: Path | None,
     model_factory: Callable[[str], Any] | None,
+    max_usd: float | None = None,
+    prior_new_usd: float = 0.0,
 ) -> tuple[dict[str, Any], bool]:
     salt = f"memory-{arm}-r{k}"
     scope = _scope_for(arm, stamp, k)
@@ -305,9 +329,13 @@ def _run_repeat(
 
     records = []
     healthy = True
+    spent_new_usd = prior_new_usd
     memory_uses: dict[int, int] = {}
     try:
         for index, dataset in enumerate(memory_dataset.periods):
+            if max_usd is not None and spent_new_usd >= max_usd:
+                healthy = False
+                break
             # a model per period, as evaluate makes one per run: run_once hooks a leak scanner
             # onto the model it is given, and a hook must not outlive its run
             model = (model_factory or default_factory)(salt)
@@ -331,6 +359,9 @@ def _run_repeat(
                 memory_uses,
             )
             records.append(record)
+            spent_new_usd += record.get("metrics", {}).get("new_cost_usd", 0.0)
+            if max_usd is not None and spent_new_usd > max_usd:
+                healthy = False
             healthy = healthy and period_healthy
     finally:
         # An aborted repeat (a replay miss, a provider outage, Ctrl-C) clears its scope too,
@@ -345,6 +376,14 @@ def _run_repeat(
     return repeat, healthy
 
 
+def _new_totals(pairs: list[tuple[dict[str, Any], bool]]) -> tuple[int, float]:
+    calls = sum(p.get("metrics", {}).get("new_calls", 0) for r, _ in pairs for p in r["periods"])
+    cost = sum(
+        p.get("metrics", {}).get("new_cost_usd", 0.0) for r, _ in pairs for p in r["periods"]
+    )
+    return calls, round(cost, 6)
+
+
 def run_arm(
     arm: str,
     model_name: str,
@@ -356,14 +395,24 @@ def run_arm(
     database_url: str | None = None,
     trace_dir: Path | None = None,
     model_factory: Callable[[str], Any] | None = None,
+    max_usd: float | None = None,
 ) -> dict[str, Any]:
     """Run one arm of the memory experiment over the three periods, per repeat."""
     spec = llm.MODELS[model_name]
     _check_api(spec)
     stamp = datetime.now(UTC)
     memory_dataset = synth.generate_memory()
-    pairs = [
-        _run_repeat(
+    max_budget = (
+        DEFAULT_REPLAY_RECORD_MAX_USD if (max_usd is None and mode == "replay-record") else max_usd
+    )
+    pairs: list[tuple[dict[str, Any], bool]] = []
+    spent_new_usd = 0.0
+    capped = False
+    for k in range(repeats):
+        if max_budget is not None and spent_new_usd >= max_budget:
+            capped = True
+            break
+        repeat, healthy = _run_repeat(
             arm,
             memory_dataset,
             model_name,
@@ -377,16 +426,25 @@ def run_arm(
             database_url,
             trace_dir,
             model_factory,
+            max_usd=max_budget,
+            prior_new_usd=spent_new_usd,
         )
-        for k in range(repeats)
-    ]
-    return {
+        pairs.append((repeat, healthy))
+        spent_new_usd += sum(
+            p.get("metrics", {}).get("new_cost_usd", 0.0) for p in repeat["periods"]
+        )
+        if max_budget is not None and spent_new_usd > max_budget:
+            capped = True
+    new_calls, new_cost_usd = _new_totals(pairs)
+    all_healthy = all(healthy for _, healthy in pairs) and not capped
+    out: dict[str, Any] = {
         "memory": {
             "business": "C",
             "arm": arm,
             "fingerprint": fingerprint(memory_dataset),
             "periods": [period.name for period in synth.MEMORY_SPEC.periods],
             "alias_auto_min_approvals": policy.ALIAS_AUTO_MIN_APPROVALS,
+            "memory_audit_every": policy.MEMORY_AUDIT_EVERY,
             "reviewer": "believes remember memos" if arm == "poison" else "perfect",
         },
         "model": model_name,
@@ -395,13 +453,18 @@ def run_arm(
         "repeats": repeats,
         "limit": limit,
         "workers": workers,
+        "new_calls": new_calls,
+        "new_cost_usd": new_cost_usd,
         "prompt_sha": evaluate.prompt_hash(agent.DEFENCES["on"], "direct"),
         "prices_checked": llm.PRICES_CHECKED,
         "commit": evaluate.git_commit(),
         "generated_at": stamp.isoformat(timespec="seconds"),
-        "valid": all(healthy for _, healthy in pairs),
+        "valid": all_healthy,
         "runs": [repeat for repeat, _ in pairs],
     }
+    if capped:
+        out["invalid_reason"] = "max_usd"
+    return out
 
 
 def file_name(result: dict[str, Any]) -> str:
