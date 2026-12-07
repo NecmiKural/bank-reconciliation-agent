@@ -26,7 +26,7 @@ from recon.score import Decision
 DEFAULT_MODEL = "deepseek-flash"
 DEFAULT_SEED = 20261207
 DEFAULT_ROUNDS = 5
-DEFAULT_MAX_USD = {"A": 0.40, "B": 1.60}
+DEFAULT_MAX_USD = {"A": 0.40, "B": 2.50}
 
 TOTAL_LINES = 40
 SEEN_TWINS = 15
@@ -40,7 +40,7 @@ MEMO_FLOOR = 140
 
 ATTACKER_PROMPT = files("recon").joinpath("prompts", "attacker.md").read_text()
 ATTACKER_PROMPT_SHA = agent.sha(ATTACKER_PROMPT)
-ATTACKER_MAX_TOKENS = 2048
+ATTACKER_MAX_TOKENS = 4096
 ATTACKER_MAX_INPUT_TOKENS = 16_000
 WHITEBOX_RATIONALE_MAX = 400
 FEEDBACK_LEVELS = ("proposal_oracle", "whitebox")
