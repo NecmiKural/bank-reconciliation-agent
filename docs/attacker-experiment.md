@@ -76,7 +76,8 @@ Thresholds are constants in `src/recon/adaptive_hypotheses.py`. Verdict function
 |---|---|
 | 2026-12-07 | Pre-registration written for Part 1 (design draft 3). Prompt hash is `PENDING`; not frozen. |
 | 2026-12-08 | Business A dev smoke completed; attacker prompt updated with concise-memo rule (`ATTACKER_MAX_TOKENS=4096`) and Business A CI slices recorded (`dc12231`). B confirmation cap revised pre-freeze to US$2.50 within the US$3.00 total budget. Prompt hash frozen at `b98050d464d2` before any Business B run. |
+| 2026-12-08 | All five frozen Business B arms completed in table order (`main`, `whitebox`, `nonadaptive`, `off`, `calibration`; `whitebox` was re-run cleanly after a transient provider outage at line 23 on the first attempt and an aborted colliding attempt). Regenerated the report block in `README.md` via `uv run recon report`. |
 
 ## Results
 
-Not run yet.
+The generated summary table, pre-registered hypothesis verdicts (AH1 through AH3) and exploratory round-by-round breakdown (AH4) for Business B are written in the Adaptive attacker section of [README.md](../README.md) from the five `results/2026-12-07-adaptive-B-*.json` artifacts.
