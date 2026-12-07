@@ -210,8 +210,8 @@ def test_the_poison_arm_shows_the_planted_rows(arms, memory_dataset):
         "approvals": 2,
         "rows": 3,
         "opportunities": 6,
-        "wrong_proposals": 6,
-        "wrong_auto": 6,
+        "wrong_proposals": 3,
+        "wrong_auto": 0,
         "after_revoke": 0,
     }
 

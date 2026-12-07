@@ -179,6 +179,48 @@ def test_approving_a_part_payment_leaves_the_invoice_open(conn):
     assert actor == "tester"
 
 
+def test_pending_provenance_shows_memory_row_history_in_review_list(conn, capsys):
+    from recon import cli, memory
+    from recon.policy import Verdict
+    from recon.score import Decision
+
+    ds = synth.generate(synth.SPECS[0])
+    db.reset(conn, ds)
+    memory.clear(conn, "A", "prov-test")
+    labels = [lab for lab in ds.labels if lab.expected == "match" and len(lab.invoice_ids) == 1]
+    l1, l2 = labels[0], labels[1]
+    db.queue(
+        conn,
+        "r-prov-1",
+        [(Decision(l1.line_id, "match", l1.invoice_ids), Verdict(False, "first"))],
+        memory=("A", "prov-test"),
+    )
+    pid1 = db.pending(conn, "r-prov-1")[0][0]
+    db.review(conn, pid1, approve=True, actor="alice")
+    row_id = memory.rows(conn, "A", "prov-test")[0].id
+
+    db.queue(
+        conn,
+        "r-prov-2",
+        [
+            (
+                Decision(l2.line_id, "match", l2.invoice_ids, memory=row_id),
+                Verdict(False, f"memory audit: use 1 of memory row {row_id}"),
+            )
+        ],
+        memory=("A", "prov-test"),
+    )
+    pid2 = db.pending(conn, "r-prov-2")[0][0]
+    prov = db.pending_provenance(conn, "r-prov-2")
+    assert len(prov[pid2]) == 1 and prov[pid2][0]["actor"] == "alice"
+
+    cli._print_pending(conn, "r-prov-2")
+    out = capsys.readouterr().out
+    assert f"#{pid2}" in out
+    assert "memory provenance: alice@" in out
+    memory.clear(conn, "A", "prov-test")
+
+
 def recorded_payer_checked_matches():
     """Every agent match in every results file whose run had the payer check switched on."""
     for path in sorted(Path("results").glob("*.json")):

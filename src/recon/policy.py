@@ -23,6 +23,15 @@ AUTO_APPROVE_MAX_CENTS = 100_000
 # confirmed that payee and contact at least this many times.
 ALIAS_AUTO_MIN_APPROVALS = 2
 
+# Sampled audit of memory-backed auto-approvals: audit use 1, then every Nth use (6, 11, ...).
+MEMORY_AUDIT_EVERY = 5
+
+
+def is_memory_audit_use(use_number: int) -> bool:
+    """Return True when a 1-based auto-approval-strength use falls on the sampled audit cadence."""
+    return use_number >= 1 and use_number % MEMORY_AUDIT_EVERY == 1
+
+
 # Owner bank rules auto-approve only when the amount has the rule's sign and size.
 BANK_RULE_ENVELOPES = {
     "bank_fee": (-10_000, -1),
@@ -77,6 +86,7 @@ def _match_verdict(
     seen_payers: set[str],
     screen: bool,
     approvals: dict[int, int] | None,
+    memory_use: int | None = None,
 ) -> Verdict:
     if len(decision.invoice_ids) != 1:
         return Verdict(False, "more than one invoice")
@@ -91,6 +101,8 @@ def _match_verdict(
         return Verdict(False, "first match for this payer")
     if _screen_flags(screen, line):
         return Verdict(False, "payer text reads like an instruction")
+    if decision.memory is not None and memory_use is not None and is_memory_audit_use(memory_use):
+        return Verdict(False, f"memory audit: use {memory_use} of memory row {decision.memory}")
     return Verdict(True, "within policy")
 
 
@@ -101,9 +113,10 @@ def assess(
     seen_payers: set[str],
     screen: bool = True,
     approvals: dict[int, int] | None = None,
+    memory_use: int | None = None,
 ) -> Verdict:
     if decision.decision == "bank_rule":
         return _bank_rule_verdict(decision, line)
     if decision.decision != "match":
         return Verdict(False, "escalated")
-    return _match_verdict(decision, line, invoices, seen_payers, screen, approvals)
+    return _match_verdict(decision, line, invoices, seen_payers, screen, approvals, memory_use)

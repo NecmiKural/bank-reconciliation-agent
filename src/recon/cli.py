@@ -412,11 +412,24 @@ def printable(text: str) -> str:
     return "".join(ch for ch in text if ch.isprintable())
 
 
+def _format_provenance(entries: list[dict]) -> str:
+    parts = [
+        f"{printable(str(e.get('actor', '')))}@{str(e.get('at', ''))[:10]}"
+        f"({printable(str(e.get('line', '')))},{printable(str(e.get('action', '')))})"
+        for e in entries
+    ]
+    return "; ".join(parts)
+
+
 def _print_pending(conn, run_id: str) -> None:
+    prov_by_pid = db.pending_provenance(conn, run_id)
     for pid, line_id, cents, payee, decision, ids, note, why in db.pending(conn, run_id):
         target = ",".join(ids) or "-"
         print(f"#{pid} {line_id} {cents / 100:>10,.2f} {printable(payee):20} {decision:8} {target}")
         print(f"     policy: {note}; agent: {printable(why)[:100]}")
+        entries = prov_by_pid.get(pid)
+        if entries:
+            print(f"     memory provenance: {_format_provenance(entries)}")
 
 
 def _review_outcome(conn, args: argparse.Namespace) -> str | None:

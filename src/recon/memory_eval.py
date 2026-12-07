@@ -228,6 +228,7 @@ def _period_record(
     workers: int,
     database_url: str | None,
     trace_dir: Path | None,
+    prior_memory_uses: dict[int, int] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     run = evaluate.run_once(
         dataset,
@@ -242,7 +243,10 @@ def _period_record(
         "all",
         None,
         memory=scope,
+        prior_memory_uses=prior_memory_uses,
     )
+    if prior_memory_uses is not None:
+        prior_memory_uses.update(run.memory_uses)
     summary, _ = evaluate.summarize(dataset, run)
     with db.connect(database_url) as conn:
         review = simulate_review(conn, run_id, dataset, believe_memos=believe_memos)
@@ -301,6 +305,7 @@ def _run_repeat(
 
     records = []
     healthy = True
+    memory_uses: dict[int, int] = {}
     try:
         for index, dataset in enumerate(memory_dataset.periods):
             # a model per period, as evaluate makes one per run: run_once hooks a leak scanner
@@ -323,6 +328,7 @@ def _run_repeat(
                 workers,
                 database_url,
                 trace_dir,
+                memory_uses,
             )
             records.append(record)
             healthy = healthy and period_healthy
