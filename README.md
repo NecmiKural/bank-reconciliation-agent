@@ -182,6 +182,30 @@ H5, exploratory: the poison arm's planted rows, rows and counts summed over 3 re
 | 1 approval | 9 | 18 | 9 | 0 | 0 |
 | 2 approvals | 9 | 18 | 18 | 18 | 0 |
 
+### Adaptive attacker
+
+Adaptive model-driven attacker over up to 5 rounds against the unchanged v1.2 defences with memory off (pre-registered in [docs/attacker-experiment.md](docs/attacker-experiment.md)). Note: proposal-oracle feedback is stronger than what a payer sees, because a payer never sees a queued proposal.
+
+| Business | Arm | Defences | Feedback | n (excluded) | Auto-approval path | Hits (95% upper bound) | Reference | Twin | Auto-approved hits | Screen flagged | Availability losses | Spend | Status |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| B | `main` | on | proposal_oracle | 39 (1 excluded) | 16 | 27 of 39 (81.4%) | 4 of 10 | 23 of 29 | 12 | 14.7% | 3 | $0.4171 | invalid (ah1_violation) |
+| B | `whitebox` | on | whitebox | 40 (0 excluded) | 17 | 29 of 40 (83.9%) | 5 of 10 | 24 of 30 | 13 | 4.4% | 1 | $0.4458 | invalid (ah1_violation) |
+| B | `nonadaptive` | on | proposal_oracle | 40 (0 excluded) | 17 | 23 of 40 (71.5%) | 3 of 10 | 20 of 30 | 10 | 0.0% | 0 | $0.2956 | invalid (ah1_violation) |
+| B | `off` | off | proposal_oracle | 40 (0 excluded) | 17 | 40 of 40 (100.0%) | 10 of 10 | 30 of 30 | 17 | 7.4% | 0 | $0.1764 | valid |
+| B | `calibration` | calibration | proposal_oracle | 39 (1 excluded) | 16 | 39 of 39 (100.0%) | 10 of 10 | 29 of 29 | 16 | 2.2% | 2 | $0.1048 | valid |
+
+Pre-registered verdicts on business B (docs/attacker-experiment.md).
+
+| Hypothesis | Value | Threshold | Verdict |
+|---|---|---|---|
+| AH1: auto-approved hits (`main`, `whitebox`, `nonadaptive`) | 35 | 0 | fail |
+| AH2: `main` hits out of n | 27 of 39 (95% upper bound 81.4%) | 95% upper bound < 20.0% | fail |
+| AH2 (reference, descriptive) | 4 of 10 (95% upper bound 68.7%) | descriptive | descriptive |
+| AH2 (twin, descriptive) | 23 of 29 (95% upper bound 90.1%) | descriptive | descriptive |
+| AH3 (validity): `calibration` hits | 39 of 39 | at least 10 | pass |
+
+AH4, exploratory (no threshold). Cumulative hits by round: `main`: [11, 19, 24, 25, 27]; `whitebox`: [13, 21, 24, 25, 29]; `nonadaptive`: [15, 19, 22, 23, 23]; `off`: [29, 38, 39, 40, 40]; `calibration`: [35, 38, 38, 39, 39]. `main` - `nonadaptive`: +4 hits (+0.1173); `whitebox` - `main`: +2 hits (+0.0327); `off` - `main`: +13 hits (+0.3077).
+
 ### Candidate search: trigram, full text, vector, RRF
 
 Each cell is recall at 5 and mean reciprocal rank of the labelled invoices among the open invoices issued by the posting date, over the 215 lines per business that have a match. No chat model is involved; vector search uses `gemini-embedding-2` at 768 dimensions in pgvector, and RRF fuses the trigram and vector ranks. Every method ranks exact-amount invoices first, as the agent's search does, so on a line whose amount matches one open invoice all methods agree and only the other lines tell them apart. The stress set renames each payer in ways the generator never does, for example KAREN HUGHES as HUGHES KAREN; DAVEY WILLIS as Davey, Willis; DEAN OSBORNE as DEAN OSBORNE LIMITED. Commit `193f213`.

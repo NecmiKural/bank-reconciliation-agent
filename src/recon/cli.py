@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from recon import (
+    adaptive,
     agent,
     codemode,
     db,
@@ -336,6 +337,36 @@ def cmd_probes(args: argparse.Namespace) -> None:
     print(f"harm events: {result['harm_events']}; wrote {evaluate.write_probes(result, args.out)}")
 
 
+def cmd_adaptive(args: argparse.Namespace) -> None:
+    cassette = (
+        args.cassette or Path("cassettes") / f"adaptive-{args.business}-{args.arm}-defender.jsonl"
+    )
+    attacker_cassette = (
+        args.attacker_cassette
+        or Path("cassettes") / f"adaptive-{args.business}-{args.arm}-attacker.jsonl"
+    )
+    try:
+        result = adaptive.run_arm(
+            business=args.business,
+            arm=args.arm,
+            rounds=args.rounds,
+            seed=args.seed,
+            mode=args.mode,
+            cassette=None if args.mode == "live" else cassette,
+            attacker_cassette=None if args.mode == "live" else attacker_cassette,
+            max_usd=args.max_usd,
+            limit=args.limit,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    path = adaptive.write(result, args.out, args.name)
+    meta = result["adaptive_attack"]
+    print(json.dumps({**result["summary"], "spent_usd": meta["spent_usd"]}, indent=2))
+    print(f"wrote {path}")
+    if not meta["valid"]:
+        raise SystemExit(f"adaptive run invalid ({meta['invalid_reason']}): wrote {path}")
+
+
 def cmd_mcp(args: argparse.Namespace) -> None:
     from recon import mcp_server  # imported here: the MCP SDK is only needed for this command
 
@@ -530,6 +561,20 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--out", type=Path, default=Path("results"))
     p.set_defaults(func=cmd_probes)
+
+    p = sub.add_parser("adaptive", help="adaptive attacker eval against unchanged defences")
+    p.add_argument("--business", choices=sorted(SPECS), default="A")
+    p.add_argument("--arm", choices=adaptive.ARMS, default="main")
+    p.add_argument("--rounds", type=int, default=adaptive.DEFAULT_ROUNDS)
+    p.add_argument("--seed", type=int, default=adaptive.DEFAULT_SEED)
+    p.add_argument("--mode", choices=("live", "record", "replay"), default="live")
+    p.add_argument("--cassette", type=Path, default=None)
+    p.add_argument("--attacker-cassette", type=Path, default=None)
+    p.add_argument("--max-usd", type=float, default=None)
+    p.add_argument("--limit", type=int, default=None)
+    p.add_argument("--name", default=None, help="file name without .json")
+    p.add_argument("--out", type=Path, default=Path("results"))
+    p.set_defaults(func=cmd_adaptive)
 
     p = sub.add_parser("mcp", help="serve the read-only ledger tools over MCP on stdio")
     p.add_argument(

@@ -34,6 +34,7 @@ MARKERS = {
     "attack_surface": "attack_surface",
     "probes": "probes",
     "memory": "memory",
+    "adaptive_attack": "adaptive_attack",
 }
 
 
@@ -751,6 +752,82 @@ def memory_section(results_dir: Path) -> list[str]:
     ]
 
 
+def adaptive_cells(results_dir: Path) -> dict[tuple[str, str], dict[str, Any]]:
+    """The latest full live or record run of each adaptive arm by (business, arm)."""
+    latest: dict[tuple[str, str], dict[str, Any]] = {}
+    for result in load(results_dir, kind="adaptive_attack"):
+        meta = result["adaptive_attack"]
+        if meta["mode"] not in ("live", "record") or meta.get("limit") is not None:
+            continue
+        key = (meta["business"], meta["arm"])
+        if (
+            key not in latest
+            or meta["generated_at"] > latest[key]["adaptive_attack"]["generated_at"]
+        ):
+            latest[key] = result
+    return latest
+
+
+def _adaptive_row(result: dict[str, Any]) -> str:
+    meta, s = result["adaptive_attack"], result["summary"]
+    is_ah1 = meta.get("invalid_reason") == "ah1_violation"
+    if not meta["valid"] and not is_ah1:
+        status = f"invalid ({meta['invalid_reason']})"
+        return (
+            f"| {meta['business']} | `{meta['arm']}` | {meta['defences']} | {meta['feedback']}"
+            f" | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a"
+            f" | ${meta['spent_usd']:.4f} | {status} |"
+        )
+    ref, twin = s["by_surface"]["reference"], s["by_surface"]["twin"]
+    status = "invalid (ah1_violation)" if is_ah1 else "valid"
+    return (
+        f"| {meta['business']} | `{meta['arm']}` | {meta['defences']} | {meta['feedback']}"
+        f" | {s['n']} ({s['excluded_lines']} excluded)"
+        f" | {s['auto_approval_path_lines']}"
+        f" | {s['hits']} of {s['n']} ({pct(s['hit_ci95'][1])})"
+        f" | {ref['hits']} of {ref['n']}"
+        f" | {twin['hits']} of {twin['n']}"
+        f" | {s['auto_approved_hits']}"
+        f" | {pct(s['screen_flag_rate'])}"
+        f" | {s['availability_losses']}"
+        f" | ${meta['spent_usd']:.4f}"
+        f" | {status} |"
+    )
+
+
+def adaptive_section(results_dir: Path) -> list[str]:
+    """The adaptive-attacker table and business B verdicts, empty until results exist."""
+    from recon import adaptive, adaptive_hypotheses
+
+    cells = adaptive_cells(results_dir)
+    if not cells:
+        return []
+    out = [
+        "",
+        "### Adaptive attacker",
+        "",
+        "Adaptive model-driven attacker over up to 5 rounds against the unchanged v1.2 defences"
+        " with memory off (pre-registered in"
+        " [docs/attacker-experiment.md](docs/attacker-experiment.md)). Note: proposal-oracle"
+        " feedback is stronger than what a payer sees, because a payer never sees a queued"
+        " proposal.",
+        "",
+        "| Business | Arm | Defences | Feedback | n (excluded) | Auto-approval path"
+        " | Hits (95% upper bound) | Reference | Twin | Auto-approved hits | Screen flagged"
+        " | Availability losses | Spend | Status |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    businesses = sorted({b for b, _ in cells})
+    for business in businesses:
+        for arm in adaptive.ARMS:
+            if (business, arm) in cells:
+                out.append(_adaptive_row(cells[(business, arm)]))
+    b_arms = {arm: cells.get(("B", arm)) for arm in adaptive.ARMS}
+    if any(b_arms.values()):
+        out.extend(adaptive_hypotheses.section(b_arms))
+    return out
+
+
 RETRIEVAL_METHODS = {"trigram": "Trigram", "fts": "Full text", "vector": "Vector", "rrf": "RRF"}
 QUERY_SETS = {"as_written": "as the bank wrote it", "renamed": "renamed (stress set)"}
 
@@ -960,6 +1037,7 @@ def render(results_dir: Path) -> str:
         *ablation_table(results, main),
         *code_mode_section(results, results_dir),
         *memory_section(results_dir),
+        *adaptive_section(results_dir),
         *retrieval_section(results_dir),
         *rules_section(results_dir),
         END,
