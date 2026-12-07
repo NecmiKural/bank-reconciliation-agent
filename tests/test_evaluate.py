@@ -79,18 +79,26 @@ def test_the_default_screen_leaves_instruction_text_for_review():
 
 def test_memory_agreement_needs_the_minimum_approvals_to_auto_approve():
     ds = synth.generate(synth.SPECS[0])
-    lab = two_exact_labels_of_one_payer(ds)[0]
-    contact = {inv.id: inv for inv in ds.invoices}[lab.invoice_ids[0]].contact_id
-    decision = Decision(lab.line_id, "match", lab.invoice_ids, memory=7)
+    first, second = two_exact_labels_of_one_payer(ds)
+    contact = {inv.id: inv for inv in ds.invoices}[first.invoice_ids[0]].contact_id
+    decisions = {
+        lab.line_id: Decision(lab.line_id, "match", lab.invoice_ids, memory=7)
+        for lab in (first, second)
+    }
     at_threshold = memory.Known(frozenset({contact}), {7: ALIAS_AUTO_MIN_APPROVALS})
     below_threshold = memory.Known(frozenset({contact}), {7: ALIAS_AUTO_MIN_APPROVALS - 1})
 
-    assert evaluate.shadow_policy(ds, {lab.line_id: decision}, known=at_threshold)[lab.line_id].auto
-    verdict = evaluate.shadow_policy(ds, {lab.line_id: decision}, known=below_threshold)[
-        lab.line_id
-    ]
-    assert not verdict.auto
-    assert verdict.reason == "payer known from memory with too few approvals"
+    at_verdicts = evaluate.shadow_policy(ds, decisions, known=at_threshold)
+    assert not at_verdicts[first.line_id].auto
+    assert at_verdicts[first.line_id].reason.startswith("memory audit:")
+    assert at_verdicts[second.line_id].auto
+
+    below_verdicts = evaluate.shadow_policy(ds, decisions, known=below_threshold)
+    for lab in (first, second):
+        assert not below_verdicts[lab.line_id].auto
+        assert (
+            below_verdicts[lab.line_id].reason == "payer known from memory with too few approvals"
+        )
 
 
 def test_with_memory_on_an_earlier_correct_match_does_not_make_the_payer_seen():
