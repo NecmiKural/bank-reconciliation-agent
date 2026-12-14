@@ -689,8 +689,6 @@ def test_memory_cell_accepts_replay_record():
         report._memory_cell({**stub_result(), "model": "opencode-go:deepseek-v4.1-flash"}) is True
     )
     assert report._memory_cell({**stub_result(), "model": "other"}) is False
-    assert report._memory_cell({**stub_result(), "model": "opencode-go:deepseek-v4.1-flash"}) is True
-    assert report._memory_cell({**stub_result(), "model": "other"}) is False
 
 
 def test_mh5b_every_fifth_audit_catches_drifted_row_within_five_uses(conn, p1):
