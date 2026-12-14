@@ -148,3 +148,23 @@ def test_a_memory_row_without_an_approval_count_has_zero_approvals(monkeypatch):
     counted = assess(decision, line(), INVOICES, {"C1"}, approvals={7: 1})
     assert not missing.auto and missing.reason == "payer known from memory with too few approvals"
     assert counted.auto
+
+
+def test_sampled_memory_audit_selects_every_fifth_use_starting_at_one():
+    assert policy.MEMORY_AUDIT_EVERY == 5
+    decision = Decision("L1", "match", ("INV-1",), memory=7)
+    for use_num in range(1, 13):
+        verdict = assess(decision, line(), INVOICES, {"C1"}, approvals={7: 2}, memory_use=use_num)
+        if use_num in (1, 6, 11):
+            assert not verdict.auto
+            assert verdict.reason.startswith("memory audit:")
+        else:
+            assert verdict.auto
+            assert verdict.reason == "within policy"
+
+
+def test_policy_assess_is_byte_identical_without_memory_use():
+    without_mem = assess(match("INV-1"), line(), INVOICES, {"C1"})
+    with_none_use = assess(match("INV-1"), line(), INVOICES, {"C1"}, memory_use=None)
+    with_use_arg = assess(match("INV-1"), line(), INVOICES, {"C1"}, memory_use=1)
+    assert without_mem == with_none_use == with_use_arg == policy.Verdict(True, "within policy")

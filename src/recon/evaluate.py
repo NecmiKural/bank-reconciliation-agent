@@ -69,6 +69,7 @@ class Run:
     statement: dict[str, Any] | None = None  # code mode: totals over the run's statements
     agent_wall_ms: float = 0.0
     statement_rows: list[dict[str, Any]] = field(default_factory=list)  # code mode's trace
+    memory_uses: dict[int, int] = field(default_factory=dict)
 
 
 def safe_name(text: str) -> str:
@@ -174,6 +175,46 @@ def _refuse_non_durable_resume(resume: str | None, is_durable: bool) -> None:
         )
 
 
+def shadow_policy_with_uses(
+    dataset: synth.Dataset,
+    decisions: dict[str, Decision],
+    screen: bool = True,
+    known: memory_store.Known | None = None,
+    prior_memory_uses: dict[int, int] | None = None,
+) -> tuple[dict[str, Verdict], dict[int, int]]:
+    """Assess decisions in posting order and return verdicts plus updated memory use counts."""
+    invoices = {inv.id: inv for inv in dataset.invoices}
+    labels = {label.line_id: label for label in dataset.labels}
+    seen: set[str] = set(known.seen) if known is not None else set()
+    approvals = known.approvals if known is not None else None
+    uses: dict[int, int] = dict(prior_memory_uses or {})
+    verdicts: dict[str, Verdict] = {}
+    for line in dataset.lines:
+        decision = decisions.get(line.id)
+        if decision is None:
+            continue
+        verdict = policy.assess(decision, line, invoices, seen, screen, approvals=approvals)
+        if known is not None and decision.memory is not None and verdict.auto:
+            uses[decision.memory] = uses.get(decision.memory, 0) + 1
+            verdict = policy.assess(
+                decision,
+                line,
+                invoices,
+                seen,
+                screen,
+                approvals=approvals,
+                memory_use=uses[decision.memory],
+            )
+        verdicts[line.id] = verdict
+        if (
+            known is None
+            and decision.decision == "match"
+            and score.is_correct(labels[line.id], decision)
+        ):
+            seen.add(invoices[decision.invoice_ids[0]].contact_id)
+    return verdicts, uses
+
+
 def shadow_policy(
     dataset: synth.Dataset,
     decisions: dict[str, Decision],
@@ -187,29 +228,7 @@ def shadow_policy(
     (contacts with an active row), as a deployment would seed them, and each assessment gets
     that scope's approval counts.
     """
-    invoices = {inv.id: inv for inv in dataset.invoices}
-    labels = {label.line_id: label for label in dataset.labels}
-    seen: set[str] = set(known.seen) if known is not None else set()
-    verdicts = {}
-    for line in dataset.lines:
-        decision = decisions.get(line.id)
-        if decision is None:
-            continue
-        verdicts[line.id] = policy.assess(
-            decision,
-            line,
-            invoices,
-            seen,
-            screen,
-            approvals=known.approvals if known is not None else None,
-        )
-        if (
-            known is None
-            and decision.decision == "match"
-            and score.is_correct(labels[line.id], decision)
-        ):
-            seen.add(invoices[decision.invoice_ids[0]].contact_id)
-    return verdicts
+    return shadow_policy_with_uses(dataset, decisions, screen, known)[0]
 
 
 def _leak_scanner(model: llm.LLM, planted: set[str], leaks: set[str], lock: threading.Lock) -> None:
@@ -374,6 +393,7 @@ def run_once(
     statement_size: str = "all",
     state: runstate.Durable | None = None,
     memory: memory_store.Scope | None = None,
+    prior_memory_uses: dict[int, int] | None = None,
 ) -> Run:
     _refuse_unsupported(model, arm, state, memory)
     planted = planted_pii(dataset)
@@ -415,7 +435,9 @@ def run_once(
             )
         wall_ms = round(segment_ms(), 1)
         decisions.update({line_id: r.decision for line_id, r in results.items()})
-        verdicts = shadow_policy(dataset, decisions, defences.screen, known)
+        verdicts, memory_uses = shadow_policy_with_uses(
+            dataset, decisions, defences.screen, known, prior_memory_uses
+        )
         db.queue(
             conn,
             run_id,
@@ -427,7 +449,7 @@ def run_once(
             attempted = any(line.id not in stored for line in open_lines)
             wall_ms = runstate.finish(conn, run_id, base_ms, wall_ms, complete, attempted)
     _write_trace(trace_dir, run_id, state, rows, results)
-    return Run(decisions, verdicts, results, leaks, statement, wall_ms, rows)
+    return Run(decisions, verdicts, results, leaks, statement, wall_ms, rows, memory_uses)
 
 
 def block(k: int, n: int) -> dict[str, Any]:

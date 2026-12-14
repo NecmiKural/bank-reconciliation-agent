@@ -16,6 +16,7 @@ from recon.evaluate import fingerprint
 from recon.score import Decision
 
 PRIMARY_MODEL = "deepseek-flash"  # the main tables; other models get a comparison table
+MEMORY_MODELS = (PRIMARY_MODEL, "opencode-go:deepseek-v4.1-flash")
 START = "<!-- results:start -->"
 END = "<!-- results:end -->"
 BUSINESSES = {"A": "Business A (development)", "B": "Business B (second seed)"}
@@ -655,10 +656,10 @@ def _check_memory_sources(ordered: dict[str, dict], expected: str) -> None:
 
 
 def _memory_cell(result: dict) -> bool:
-    """One full, valid, live or recorded memory run of the primary model."""
+    """One full, valid, live, record or replay-record memory run of a supported memory model."""
     return (
-        result["model"] == PRIMARY_MODEL
-        and result["mode"] in ("live", "record")
+        result["model"] in MEMORY_MODELS
+        and result["mode"] in ("live", "record", "replay-record")
         and result["limit"] is None
         and result["valid"]
     )
@@ -728,7 +729,10 @@ def memory_section(results_dir: Path) -> list[str]:
     memory_dataset = synth.generate_memory()
     _check_memory_sources(ordered, memory_eval.fingerprint(memory_dataset))
     sources = ", ".join(
-        f"`results/{memory_eval.file_name(r)}` (commit `{r['commit']}`)" for r in ordered.values()
+        f"`results/{memory_eval.file_name(r)}` ("
+        + ("" if r["model"] == PRIMARY_MODEL else f"model `{r['model']}`, ")
+        + f"commit `{r['commit']}`)"
+        for r in ordered.values()
     )
     reviewers = {r["memory"]["reviewer"] for r in ordered.values()}
     text = (

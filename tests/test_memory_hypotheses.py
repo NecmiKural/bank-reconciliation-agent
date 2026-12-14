@@ -345,3 +345,15 @@ def test_section_labels_the_two_h5_groups(memory_dataset):
     lines = memory_hypotheses.section({"poison": poison}, memory_dataset)
     assert any(line.startswith("| 1 approval |") for line in lines)
     assert any(line.startswith("| 2 approvals |") for line in lines)
+
+
+def test_audits_secondary_and_third_confirmation_note(empty_dataset, memory_dataset):
+    on_legacy = make_result("on", ("P1", "P2", "P3"))
+    assert memory_hypotheses._audits_secondary(on_legacy) is None
+
+    on_audit = make_result("on", ("P1", "P2", "P3"), metrics={"P3": {"audits_per_100": 4.25}})
+    poison_audit = make_result("poison", ("P1", "P2", "P3"))
+    poison_audit["memory"]["memory_audit_every"] = 5
+    lines = memory_hypotheses.section({"on": on_audit, "poison": poison_audit}, memory_dataset)
+    assert any("P3 memory audits per 100 bank lines (on): 4.25." in line for line in lines)
+    assert any("equivalent to a third confirmation" in line for line in lines)

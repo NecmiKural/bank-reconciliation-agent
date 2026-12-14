@@ -137,6 +137,22 @@ def pending(conn: psycopg.Connection, run_id: str) -> list[tuple]:
         return conn.execute(PENDING_SQL, [run_id]).fetchall()
 
 
+PENDING_PROVENANCE_SQL = """
+SELECT p.id, m.provenance
+FROM queue.proposal p
+JOIN memory.payer m ON m.id = p.memory_row
+WHERE p.run_id = %s AND p.policy = 'review'
+  AND NOT EXISTS (SELECT FROM audit.approval a WHERE a.proposal_id = p.id)
+"""
+
+
+def pending_provenance(conn: psycopg.Connection, run_id: str) -> dict[int, list[dict]]:
+    """Memory row provenance for pending proposals backed by memory, read as reviewer."""
+    with as_role(conn, "recon_reviewer"):
+        rows = conn.execute(PENDING_PROVENANCE_SQL, [run_id]).fetchall()
+    return {pid: provenance for pid, provenance in rows}
+
+
 RESOLVE_MAX_INVOICES = 3  # equals tools.MAX_INVOICES_PER_MATCH; db cannot import tools
 
 

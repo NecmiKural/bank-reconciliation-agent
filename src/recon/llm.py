@@ -52,6 +52,8 @@ class ModelSpec:
     usd_cache_write: float = 0.0
     long_prompt: int = 0  # a prompt over this many tokens pays long_multiplier on every price
     long_multiplier: float = 1.0
+    headers: dict[str, str] = field(default_factory=dict)
+    session_header: str = ""
 
     def url(self) -> str:
         if self.base_url.startswith("env:"):
@@ -73,6 +75,18 @@ MODELS = {
             0.006,
             1.20,
             _DEEPSEEK_THINKING,
+        ),
+        ModelSpec(
+            "opencode-go:deepseek-v4.1-flash",
+            "deepseek-v4.1-flash",
+            "https://opencode.ai/inference/go/openai/v1",
+            "OPENCODE_API_KEY",
+            0.30,
+            0.006,
+            1.20,
+            _DEEPSEEK_THINKING,
+            headers={"User-Agent": "bank-reconciliation-agent/1.3"},
+            session_header="x-opencode-session",
         ),
         ModelSpec(
             "deepseek-v4-pro",
@@ -156,6 +170,9 @@ def cost_usd(spec: ModelSpec, usage: Usage) -> float:
     ) / 1e6
 
 
+MODES = ("live", "record", "replay", "replay-record")
+
+
 class LLM:
     def __init__(
         self,
@@ -168,7 +185,7 @@ class LLM:
     ) -> None:
         """salt separates repeated runs of the same requests in one cassette; on_request sees
         every outgoing message list, in replay too, so leak scans cover recorded runs."""
-        if mode not in ("live", "record", "replay"):
+        if mode not in MODES:
             raise ValueError(f"unknown mode {mode!r}")
         if mode != "live" and cassette is None:
             raise ValueError(f"{mode} mode needs a cassette path")
@@ -196,8 +213,20 @@ class LLM:
                     f"{self.spec.key_env} is not set: add it to .env and run with"
                     " `uv run --env-file .env ...`"
                 )
-            self._client = OpenAI(base_url=self.spec.url(), api_key=key, timeout=120)
+            self._client = OpenAI(
+                base_url=self.spec.url(),
+                api_key=key,
+                timeout=120,
+                default_headers=self.spec.headers or None,
+            )
         return self._client
+
+    def _session_id(self, messages: list[dict]) -> str:
+        first_user = next(
+            (str(m.get("content", "")) for m in messages if m.get("role") == "user"), ""
+        )
+        digest = hashlib.sha256(f"{self.salt}\0{first_user}".encode()).hexdigest()[:12]
+        return f"recon-{digest}"
 
     def chat(
         self,
@@ -219,18 +248,22 @@ class LLM:
         if self.on_request is not None:
             self.on_request(messages)
         key = request_key({**body, "salt": self.salt} if self.salt else body)
-        if self.mode == "replay":
-            entry = self.recorded.get(key)
-            if entry is None:
+        if self.mode in ("replay", "replay-record"):
+            with self._lock:
+                entry = self.recorded.get(key)
+            if entry is not None:
+                response = ChatCompletion.model_validate(entry["response"])
+                return Reply(response, entry["latency_ms"], replayed=True)
+            if self.mode == "replay":
                 raise ReplayMiss(f"no recorded response for request {key[:12]}")
-            response = ChatCompletion.model_validate(entry["response"])
-            return Reply(response, entry["latency_ms"], replayed=True)
 
         start = time.perf_counter()
         kwargs = {k: v for k, v in body.items() if v or k != "tools"}  # omit an empty tool list
+        if self.spec.session_header:
+            kwargs["extra_headers"] = {self.spec.session_header: self._session_id(messages)}
         response = self.client.chat.completions.create(**kwargs)
         latency_ms = round((time.perf_counter() - start) * 1000, 1)
-        if self.mode == "record":
+        if self.mode in ("record", "replay-record"):
             entry = {
                 "key": key,
                 "latency_ms": latency_ms,
@@ -240,4 +273,5 @@ class LLM:
                 self.cassette.parent.mkdir(parents=True, exist_ok=True)
                 with self.cassette.open("a") as f:
                     f.write(json.dumps(entry, sort_keys=True) + "\n")
+                self.recorded[key] = entry
         return Reply(response, latency_ms, replayed=False)

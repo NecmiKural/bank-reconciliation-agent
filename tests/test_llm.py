@@ -100,3 +100,48 @@ def test_salt_keeps_repeats_apart_and_on_request_sees_every_call(tmp_path):
             MESSAGES, tools=[]
         )
         assert reply.response.choices[0].message.content == text
+
+
+def test_replay_record_replays_hits_and_records_misses(tmp_path):
+    cassette = tmp_path / "c.jsonl"
+    spec = llm.MODELS["deepseek-flash"]
+    llm.LLM(
+        spec, "record", cassette, FakeClient([completion(content="cached", finish="stop")])
+    ).chat(MESSAGES, tools=[])
+    fake = FakeClient([completion(content="fresh", finish="stop")])
+    hybrid = llm.LLM(spec, "replay-record", cassette, fake)
+    first = hybrid.chat(MESSAGES, tools=[])
+    second_msgs = [*MESSAGES, {"role": "user", "content": "second question"}]
+    second = hybrid.chat(second_msgs, tools=[])
+    assert first.replayed is True and first.response.choices[0].message.content == "cached"
+    assert second.replayed is False and second.response.choices[0].message.content == "fresh"
+    assert len(fake.requests) == 1
+    assert len(cassette.read_text().splitlines()) == 2
+    replayed = llm.LLM(spec, "replay", cassette).chat(second_msgs, tools=[])
+    assert replayed.replayed is True and replayed.response.choices[0].message.content == "fresh"
+
+
+def test_opencode_go_sends_stable_session_header_outside_request_key(tmp_path):
+    spec = llm.MODELS["opencode-go:deepseek-v4.1-flash"]
+    cassette = tmp_path / "opencode.jsonl"
+    fake = FakeClient(
+        [
+            completion(content="turn1", finish="stop"),
+            completion(content="turn2", finish="stop"),
+            completion(content="other", finish="stop"),
+        ]
+    )
+    client = llm.LLM(spec, "record", cassette, fake, salt="memory-on-r0")
+    client.chat(MESSAGES, tools=[])
+    client.chat(
+        [*MESSAGES, {"role": "assistant", "content": "turn1"}, {"role": "user", "content": "go"}],
+        tools=[],
+    )
+    other = [{"role": "user", "content": "different bank line"}]
+    client.chat(other, tools=[])
+
+    s1 = fake.requests[0]["extra_headers"]["x-opencode-session"]
+    s2 = fake.requests[1]["extra_headers"]["x-opencode-session"]
+    s3 = fake.requests[2]["extra_headers"]["x-opencode-session"]
+    assert s1.startswith("recon-") and s1 == s2 and s1 != s3
+    assert "x-opencode-session" not in cassette.read_text()

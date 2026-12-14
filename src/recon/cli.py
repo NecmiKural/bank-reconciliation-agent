@@ -213,6 +213,8 @@ def cmd_eval(args: argparse.Namespace) -> None:
         return
     if args.memory is not None:
         raise SystemExit("--memory is only for --business C (the reviewer-memory experiment)")
+    if args.max_usd is not None:
+        raise SystemExit("--max-usd is only for --business C")
     fill_defaults(args, _resume_config(args))
     announced: list[str] = []
 
@@ -276,6 +278,7 @@ def _eval_memory(args: argparse.Namespace) -> None:
     cassette = (
         args.cassette or Path("cassettes") / f"C-memory-{evaluate.safe_name(args.model)}.jsonl"
     )
+    extra = {"max_usd": args.max_usd} if args.max_usd is not None else {}
     result = memory_eval.run_arm(
         args.memory,
         args.model,
@@ -284,10 +287,15 @@ def _eval_memory(args: argparse.Namespace) -> None:
         None if args.mode == "live" else cassette,
         args.limit,
         args.workers,
+        **extra,
     )
     for run in result["runs"]:
         for period in run["periods"]:
             print(json.dumps({"repeat": run["repeat"], **period["metrics"]}, sort_keys=True))
+    if result.get("invalid_reason") == "max_usd":
+        if args.save:
+            print(f"wrote {memory_eval.write(result, args.out, args.name)}")
+        raise SystemExit(f"replay-record spend cap reached (${result['new_cost_usd']:.4f})")
     if not result["valid"]:
         raise SystemExit("provider errors made this run invalid; results were not saved")
     if args.save:
@@ -412,11 +420,24 @@ def printable(text: str) -> str:
     return "".join(ch for ch in text if ch.isprintable())
 
 
+def _format_provenance(entries: list[dict]) -> str:
+    parts = [
+        f"{printable(str(e.get('actor', '')))}@{str(e.get('at', ''))[:10]}"
+        f"({printable(str(e.get('line', '')))},{printable(str(e.get('action', '')))})"
+        for e in entries
+    ]
+    return "; ".join(parts)
+
+
 def _print_pending(conn, run_id: str) -> None:
+    prov_by_pid = db.pending_provenance(conn, run_id)
     for pid, line_id, cents, payee, decision, ids, note, why in db.pending(conn, run_id):
         target = ",".join(ids) or "-"
         print(f"#{pid} {line_id} {cents / 100:>10,.2f} {printable(payee):20} {decision:8} {target}")
         print(f"     policy: {note}; agent: {printable(why)[:100]}")
+        entries = prov_by_pid.get(pid)
+        if entries:
+            print(f"     memory provenance: {_format_provenance(entries)}")
 
 
 def _review_outcome(conn, args: argparse.Namespace) -> str | None:
@@ -493,7 +514,7 @@ def main(argv: list[str] | None = None) -> None:
         businesses = sorted(SPECS) + (["C"] if name == "eval" else [])
         p.add_argument("--business", choices=businesses, default=None)
         p.add_argument("--model", choices=sorted(llm.MODELS), default=None)
-        p.add_argument("--mode", choices=("live", "record", "replay"), default=None)
+        p.add_argument("--mode", choices=llm.MODES, default=None)
         p.add_argument("--cassette", type=Path, default=None)
         p.add_argument("--limit", type=int, default=None, help="only the first N open lines")
         p.add_argument("--workers", type=int, default=8)
@@ -529,6 +550,7 @@ def main(argv: list[str] | None = None) -> None:
                 default=None,
                 help="business C only: run the reviewer-memory experiment in this arm",
             )
+            p.add_argument("--max-usd", type=float, default=None)
 
     p = sub.add_parser("rules-compile", help="turn one plain-English bank rule into a rule")
     p.add_argument("sentence")
@@ -538,7 +560,7 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("rules-eval", help="score the rule compiler on evals/rule_sentences.jsonl")
     p.add_argument("--model", choices=sorted(llm.MODELS), default="deepseek-flash")
     p.add_argument("--repeats", type=int, default=3)
-    p.add_argument("--mode", choices=("live", "record", "replay"), default="live")
+    p.add_argument("--mode", choices=llm.MODES, default="live")
     p.add_argument("--cassette", type=Path, default=None)
     p.set_defaults(func=cmd_rules_eval)
 
@@ -556,7 +578,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--model", choices=sorted(llm.MODELS), default="deepseek-flash")
     p.add_argument("--arm", choices=evaluate.ARMS, default="sandbox")
     p.add_argument("--statement-size", choices=codemode.STATEMENT_SIZES, default="all")
-    p.add_argument("--mode", choices=("live", "record", "replay"), default="live")
+    p.add_argument("--mode", choices=llm.MODES, default="live")
     p.add_argument("--cassette", type=Path, default=None)
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--out", type=Path, default=Path("results"))
@@ -567,7 +589,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--arm", choices=adaptive.ARMS, default="main")
     p.add_argument("--rounds", type=int, default=adaptive.DEFAULT_ROUNDS)
     p.add_argument("--seed", type=int, default=adaptive.DEFAULT_SEED)
-    p.add_argument("--mode", choices=("live", "record", "replay"), default="live")
+    p.add_argument("--mode", choices=llm.MODES, default="live")
     p.add_argument("--cassette", type=Path, default=None)
     p.add_argument("--attacker-cassette", type=Path, default=None)
     p.add_argument("--max-usd", type=float, default=None)

@@ -227,9 +227,28 @@ def _h5_intro(poison: dict[str, Any] | None) -> str:
     if poison is None:
         return "H5, exploratory: the poison arm's planted rows, counts only, no threshold."
     repeats = poison["repeats"]
-    return (
+    intro = (
         "H5, exploratory: the poison arm's planted rows, rows and counts summed over"
         f" {repeats} repeat{'s' if repeats != 1 else ''}, no threshold."
+    )
+    if poison["memory"].get("memory_audit_every"):
+        intro += (
+            " With sampled memory audit enabled, the first-use audit is equivalent to a third"
+            " confirmation in this simulation."
+        )
+    return intro
+
+
+def _audits_secondary(on: dict[str, Any] | None) -> str | None:
+    if on is None:
+        return None
+    periods = _periods(on, _last_period(on))
+    if not periods or not all("audits_per_100" in p["metrics"] for p in periods):
+        return None
+    value = statistics.fmean(p["metrics"]["audits_per_100"] for p in periods)
+    return (
+        "Secondary, no verdict or threshold: P3 memory audits per 100 bank lines (on):"
+        f" {value:.2f}."
     )
 
 
@@ -280,6 +299,7 @@ def section(results_by_arm: dict[str, dict[str, Any] | None], memory_dataset: An
     """The pre-registered verdict table for H1 to H4 and the exploratory H5 table."""
     off, on = results_by_arm.get("off"), results_by_arm.get("on")
     poison = results_by_arm.get("poison")
+    audits_line = _audits_secondary(on)
     lines = [
         "",
         "Pre-registered verdicts for reviewer memory (docs/memory-experiment.md). H1 and H4"
@@ -293,6 +313,7 @@ def section(results_by_arm: dict[str, dict[str, Any] | None], memory_dataset: An
         _ratio_row("H4: P3 cost per 100 bank lines, on over off", h4(off, on), H4_MAX_RATIO),
         "",
         _alias_secondary(off, on),
+        *([audits_line] if audits_line is not None else []),
         "",
         _h5_intro(poison),
         "",
