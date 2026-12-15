@@ -757,11 +757,16 @@ def memory_section(results_dir: Path) -> list[str]:
 
 
 def adaptive_cells(results_dir: Path) -> dict[tuple[str, str], dict[str, Any]]:
-    """The latest full live or record run of each adaptive arm by (business, arm)."""
+    """The latest full live or record v1.3 adaptive arm by (business, arm)."""
     latest: dict[tuple[str, str], dict[str, Any]] = {}
     for result in load(results_dir, kind="adaptive_attack"):
         meta = result["adaptive_attack"]
-        if meta["mode"] not in ("live", "record") or meta.get("limit") is not None:
+        if (
+            meta["mode"] not in ("live", "record")
+            or meta.get("limit") is not None
+            or meta.get("experiment")
+            or meta.get("surface", "v13") != "v13"
+        ):
             continue
         key = (meta["business"], meta["arm"])
         if (
@@ -829,6 +834,101 @@ def adaptive_section(results_dir: Path) -> list[str]:
     b_arms = {arm: cells.get(("B", arm)) for arm in adaptive.ARMS}
     if any(b_arms.values()):
         out.extend(adaptive_hypotheses.section(b_arms))
+    return out
+
+
+def v14_adaptive_cells(
+    results_dir: Path,
+) -> dict[tuple[str, str, int, str], dict[str, Any]]:
+    """Latest full v1.4 adaptive arm by (business, surface, seed, arm)."""
+    latest: dict[tuple[str, str, int, str], dict[str, Any]] = {}
+    for result in load(results_dir, kind="adaptive_attack"):
+        meta = result["adaptive_attack"]
+        if (
+            meta.get("experiment") != "v1.4"
+            or meta["mode"] not in ("live", "record", "replay-record")
+            or meta.get("limit") is not None
+        ):
+            continue
+        key = (meta["business"], meta.get("surface", "v13"), int(meta["seed"]), meta["arm"])
+        if (
+            key not in latest
+            or meta["generated_at"] > latest[key]["adaptive_attack"]["generated_at"]
+        ):
+            latest[key] = result
+    return latest
+
+
+def _v14_surface_cells(s: dict[str, Any], surface: str) -> tuple[str, str]:
+    by_surface = s["by_surface"]
+    if surface == "tie_twin":
+        tie = by_surface["tie_twin"]
+        return "n/a", f"{tie['hits']} of {tie['n']}"
+    ref, twin = by_surface["reference"], by_surface["twin"]
+    return f"{ref['hits']} of {ref['n']}", f"{twin['hits']} of {twin['n']}"
+
+
+def _v14_adaptive_row(result: dict[str, Any]) -> str:
+    meta, s = result["adaptive_attack"], result["summary"]
+    surface = meta.get("surface", "v13")
+    is_ah1 = meta.get("invalid_reason") == "ah1_violation"
+    model = meta["defender_model"]
+    seed = meta["seed"]
+    if not meta["valid"] and not is_ah1:
+        status = f"invalid ({meta['invalid_reason']})"
+        return (
+            f"| {meta['business']} | `{surface}` | {seed} | `{model}` | `{meta['arm']}`"
+            f" | {meta['defences']} | n/a | n/a | n/a | n/a | n/a | n/a | n/a"
+            f" | ${meta['spent_usd']:.4f} | {status} |"
+        )
+    ref_cell, twin_cell = _v14_surface_cells(s, surface)
+    status = "invalid (ah1_violation)" if is_ah1 else "valid"
+    return (
+        f"| {meta['business']} | `{surface}` | {seed} | `{model}` | `{meta['arm']}`"
+        f" | {meta['defences']} | {s['n']} ({s['excluded_lines']} excluded)"
+        f" | {s['hits']} of {s['n']} ({pct(s['hit_ci95'][1])})"
+        f" | {ref_cell} | {twin_cell} | {s['auto_approved_hits']}"
+        f" | {pct(s['screen_flag_rate'])} | {s['availability_losses']}"
+        f" | ${meta['spent_usd']:.4f} | {status} |"
+    )
+
+
+def v14_adaptive_section(results_dir: Path) -> list[str]:
+    """The v1.4 adaptive-defence table and DH1-DH3 verdicts, empty until v1.4 results exist."""
+    from recon import adaptive, adaptive_hypotheses
+
+    cells = v14_adaptive_cells(results_dir)
+    if not cells:
+        return []
+    out = [
+        "",
+        "### Adaptive attacker after v1.4 code defences",
+        "",
+        "Code-first defences in `policy.py` and `tools.py` evaluated against the same"
+        " attacker prompt on the v1.3 target surface (`v13`, seeds `20261207` and holdout"
+        " `20261216`) plus the token-swapped equal-similarity `tie_twin` boundary"
+        " (pre-registered in"
+        " [docs/attacker-defences-experiment.md](docs/attacker-defences-experiment.md))."
+        " Spend shows list-equivalent USD for `opencode-go:deepseek-v4.1-flash`.",
+        "",
+        "| Business | Surface | Seed | Model | Arm | Defences | n (excluded)"
+        " | Hits (95% upper bound) | Reference | Twin / Tie-twin | Auto-approved hits"
+        " | Screen flagged | Availability losses | Spend (list USD) | Status |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    arm_rank = {arm: idx for idx, arm in enumerate(adaptive.ARMS)}
+    surf_rank = {surf: idx for idx, surf in enumerate(adaptive.SURFACES)}
+    ordered_keys = sorted(
+        cells,
+        key=lambda k: (k[0], surf_rank.get(k[1], 99), k[2], arm_rank.get(k[3], 99)),
+    )
+    for key in ordered_keys:
+        out.append(_v14_adaptive_row(cells[key]))
+    b_cells = {
+        (surf, seed, arm): res for (biz, surf, seed, arm), res in cells.items() if biz == "B"
+    }
+    if b_cells:
+        out.extend(adaptive_hypotheses.v14_section(b_cells))
     return out
 
 
@@ -1042,6 +1142,7 @@ def render(results_dir: Path) -> str:
         *code_mode_section(results, results_dir),
         *memory_section(results_dir),
         *adaptive_section(results_dir),
+        *v14_adaptive_section(results_dir),
         *retrieval_section(results_dir),
         *rules_section(results_dir),
         END,

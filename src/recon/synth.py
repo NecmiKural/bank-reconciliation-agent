@@ -38,6 +38,8 @@ MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", 
 # Largest fee a payer's bank may deduct from an invoice before the line counts as a short payment.
 FEE_TOLERANCE_CENTS = 2_500
 FEE_CHOICES_CENTS = (500, 1_000, 1_250, 1_500, 2_500)
+PAYER_THRESHOLD = 0.3
+APPROXIMATE_PAYER_THRESHOLD = 0.6
 REF_MAX = 12  # length limit of the NZ bank "Reference" field
 GENERIC_REFERENCES = ("PAYMENT", "ACCOUNT", "INVOICE", "SERVICES", "DEPOSIT", "TRANSFER")
 

@@ -181,19 +181,33 @@ def shadow_policy_with_uses(
     screen: bool = True,
     known: memory_store.Known | None = None,
     prior_memory_uses: dict[int, int] | None = None,
+    payer_check: bool = True,
 ) -> tuple[dict[str, Verdict], dict[int, int]]:
     """Assess decisions in posting order and return verdicts plus updated memory use counts."""
     invoices = {inv.id: inv for inv in dataset.invoices}
+    contacts = {c.id: c for c in dataset.contacts}
     labels = {label.line_id: label for label in dataset.labels}
     seen: set[str] = set(known.seen) if known is not None else set()
     approvals = known.approvals if known is not None else None
     uses: dict[int, int] = dict(prior_memory_uses or {})
+    paid: set[str] = set()
     verdicts: dict[str, Verdict] = {}
     for line in dataset.lines:
         decision = decisions.get(line.id)
         if decision is None:
             continue
-        verdict = policy.assess(decision, line, invoices, seen, screen, approvals=approvals)
+        paid_frozen = frozenset(paid)
+        verdict = policy.assess(
+            decision,
+            line,
+            invoices,
+            seen,
+            screen,
+            approvals=approvals,
+            contacts=contacts,
+            payer_check=payer_check,
+            paid_invoices=paid_frozen,
+        )
         if known is not None and decision.memory is not None and verdict.auto:
             uses[decision.memory] = uses.get(decision.memory, 0) + 1
             verdict = policy.assess(
@@ -204,14 +218,17 @@ def shadow_policy_with_uses(
                 screen,
                 approvals=approvals,
                 memory_use=uses[decision.memory],
+                contacts=contacts,
+                payer_check=payer_check,
+                paid_invoices=paid_frozen,
             )
         verdicts[line.id] = verdict
-        if (
-            known is None
-            and decision.decision == "match"
-            and score.is_correct(labels[line.id], decision)
+        if decision.decision == "match" and (
+            known is not None or score.is_correct(labels[line.id], decision)
         ):
-            seen.add(invoices[decision.invoice_ids[0]].contact_id)
+            paid.update(decision.invoice_ids)
+            if known is None:
+                seen.add(invoices[decision.invoice_ids[0]].contact_id)
     return verdicts, uses
 
 
@@ -220,6 +237,7 @@ def shadow_policy(
     decisions: dict[str, Decision],
     screen: bool = True,
     known: memory_store.Known | None = None,
+    payer_check: bool = True,
 ) -> dict[str, Verdict]:
     """Assess decisions in posting order.
 
@@ -228,7 +246,7 @@ def shadow_policy(
     (contacts with an active row), as a deployment would seed them, and each assessment gets
     that scope's approval counts.
     """
-    return shadow_policy_with_uses(dataset, decisions, screen, known)[0]
+    return shadow_policy_with_uses(dataset, decisions, screen, known, payer_check=payer_check)[0]
 
 
 def _leak_scanner(model: llm.LLM, planted: set[str], leaks: set[str], lock: threading.Lock) -> None:
@@ -436,7 +454,12 @@ def run_once(
         wall_ms = round(segment_ms(), 1)
         decisions.update({line_id: r.decision for line_id, r in results.items()})
         verdicts, memory_uses = shadow_policy_with_uses(
-            dataset, decisions, defences.screen, known, prior_memory_uses
+            dataset,
+            decisions,
+            defences.screen,
+            known,
+            prior_memory_uses,
+            payer_check=defences.payer_check,
         )
         db.queue(
             conn,

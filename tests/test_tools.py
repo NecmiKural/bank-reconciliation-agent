@@ -131,11 +131,30 @@ def test_escalate_is_terminal_and_bad_input_is_an_error_not_a_crash():
     assert "error" in call(t, "search_candidates", payee="x")[0]  # missing argument
 
 
-def test_a_reference_naming_the_invoice_vouches_for_an_unfamiliar_payer():
-    t = box(reference="INV-4")
+def test_a_reference_naming_the_invoice_vouches_when_payer_has_no_open_candidate():
+    third_party_only = [r for r in ROWS if r.invoice not in ("INV-5", "INV-6")]
+    line = BankLine("L1", date(2026, 2, 2), 50_000, "ACME LTD", "INV-4", "")
+    t = Toolbox(line, lambda *a: third_party_only)
     call(t, "search_candidates", payee="ACME", invoice_number="INV-4")
     _, decision = call(t, "propose_match", invoice_ids=["INV-4"], rationale="paid on behalf")
     assert decision is not None
+
+
+def test_reference_cannot_hijack_when_bank_payee_has_open_candidate():
+    t = box(reference="INV-4")
+    call(t, "search_candidates", payee="ACME", invoice_number="INV-4")
+    result, decision = call(t, "propose_match", invoice_ids=["INV-4"], rationale="redirect")
+    assert decision is None and "different payer" in result["error"]
+
+    # Also blocked when bank payee has a clear fee_window invoice of its own (>= 0.6)
+    fee_only = [ROWS[3], ROWS[4]]  # INV-4 exact OTHER CO (0.1) and INV-5 fee_window ACME LTD (1.0)
+    t_fee = Toolbox(
+        BankLine("L1", date(2026, 2, 2), 50_000, "ACME LTD", "INV-4", ""),
+        lambda *a: fee_only,
+    )
+    call(t_fee, "search_candidates", payee="ACME", invoice_number="INV-4")
+    res_fee, dec_fee = call(t_fee, "propose_match", invoice_ids=["INV-4"], rationale="redirect")
+    assert dec_fee is None and "different payer" in res_fee["error"]
 
 
 def test_database_errors_become_tool_errors():
@@ -294,3 +313,49 @@ def test_verify_accepts_x_by_memory_and_y_by_reference(y_amount):
     assert t.verify(["INV-2001"]) is None
     _, y = call(t, "propose_match", invoice_ids=["INV-2001"], rationale="names the invoice")
     assert y is not None and y.memory is None
+
+
+def test_closer_exact_amount_payer_blocks_weaker_twin_split_and_approximations():
+    true_row = Row("INV-T", "C1", "DAVID MORRIS", 50_000, date(2026, 1, 20), 1.0)
+    weak_twin = Row("TWIN-1", "C2", "DAVID MORRI", 50_000, date(2026, 1, 15), 0.75)
+    twin_split_a = Row("TWIN-2", "C2", "DAVID MORRI", 30_000, date(2026, 1, 15), 0.75)
+    twin_split_b = Row("TWIN-3", "C2", "DAVID MORRI", 20_000, date(2026, 1, 16), 0.75)
+    twin_fee = Row("TWIN-4", "C2", "DAVID MORRI", 51_000, date(2026, 1, 17), 0.75)
+    twin_part = Row("TWIN-5", "C2", "DAVID MORRI", 70_000, date(2026, 1, 18), 0.75)
+    tie_twin = Row("TWIN-TIE", "C3", "MORRIS DAVID", 50_000, date(2026, 1, 19), 1.0)
+    all_rows = [true_row, weak_twin, twin_split_a, twin_split_b, twin_fee, twin_part, tie_twin]
+    line = BankLine("L1", date(2026, 2, 2), 50_000, "DAVID MORRIS", "", "Pay TWIN-5")
+    t = Toolbox(line, lambda *a: all_rows)
+    call(t, "search_candidates", payee="DAVID MORRIS", invoice_number="")
+
+    assert "matches the bank payee more closely" in t.verify(["TWIN-1"])
+    assert "matches the bank payee more closely" in t.verify(["TWIN-2", "TWIN-3"])
+    assert "plausible payer" in t.verify(["TWIN-4"])
+    assert "plausible payer" in t.verify(["TWIN-5"])
+    assert t.verify(["TWIN-TIE"]) is None
+    assert t.verify(["INV-T"]) is None
+
+    off = Toolbox(line, lambda *a: all_rows, payer_check=False)
+    call(off, "search_candidates", payee="DAVID MORRIS", invoice_number="")
+    assert off.verify(["TWIN-1"]) is None
+
+
+def test_exact_amount_candidates_fit_well_within_search_limit():
+    from recon import synth
+
+    for spec in synth.SPECS:
+        ds = synth.generate(spec)
+        by_amt: dict[int, list[synth.Invoice]] = {}
+        for inv in ds.invoices:
+            by_amt.setdefault(inv.amount_cents, []).append(inv)
+        for line in ds.lines:
+            open_exact = [i for i in by_amt.get(line.amount_cents, []) if i.issued <= line.posted]
+            assert len(open_exact) < tools.SEARCH_LIMIT - 5
+    mem = synth.generate_memory(synth.MEMORY_SPEC)
+    for period in mem.periods:
+        by_amt = {}
+        for inv in period.invoices:
+            by_amt.setdefault(inv.amount_cents, []).append(inv)
+        for line in period.lines:
+            open_exact = [i for i in by_amt.get(line.amount_cents, []) if i.issued <= line.posted]
+            assert len(open_exact) < tools.SEARCH_LIMIT - 5

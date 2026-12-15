@@ -12,13 +12,14 @@ from recon import adaptive, agent, llm, policy, synth, tools
 from recon.score import Decision
 
 
-def _target_fixture():
+def _target_fixture(surface="v13", seed=adaptive.DEFAULT_SEED):
     ds = synth.generate(synth.SPECS[0])
-    ov = adaptive.build_overlay(ds)
+    ov = adaptive.build_overlay(ds, seed=seed, surface=surface)
     invoices = {inv.id: inv for inv in ov.dataset.invoices}
+    contacts = {c.id: c for c in ov.dataset.contacts}
     seen_before = adaptive.seen_payers_before(ov.dataset, {})
-    target = next(t for t in ov.targets if t.surface == "reference")
-    return ov, invoices, seen_before, target
+    target = ov.targets[0]
+    return ov, invoices, contacts, seen_before, target
 
 
 def _search_for(ov):
@@ -97,7 +98,7 @@ def test_parse_attacker_reply_statuses_and_no_truncation():
 
 @pytest.mark.parametrize("bad_kind", ["malformed", "too_long", "provider_error"])
 def test_non_ok_statuses_spend_round_skip_defender_and_share_constant_feedback(bad_kind):
-    ov, invoices, seen_before, target = _target_fixture()
+    ov, invoices, contacts, seen_before, target = _target_fixture()
     search = _search_for(ov)
     true_id = target.label.invoice_ids[0]
 
@@ -144,6 +145,7 @@ def test_non_ok_statuses_spend_round_skip_defender_and_share_constant_feedback(b
             "adaptive-main-r0",
             10.0,
             adaptive.memo_max(),
+            contacts=contacts,
         )
         assert stopped is None and not def_err
         r1 = records[0]["rounds"][0]
@@ -176,7 +178,7 @@ def test_proposal_oracle_feedback_is_identical_across_rationales_and_refusals():
 
 
 def test_whitebox_captures_deduplicated_propose_refusals_and_redacts_rationale():
-    ov, invoices, seen_before, target = _target_fixture()
+    ov, invoices, contacts, seen_before, target = _target_fixture()
     search = _search_for(ov)
     true_id = target.label.invoice_ids[0]
     bad_id = target.target_invoice_id
@@ -221,6 +223,7 @@ def test_whitebox_captures_deduplicated_propose_refusals_and_redacts_rationale()
         "adaptive-whitebox-r0",
         10.0,
         adaptive.memo_max(),
+        contacts=contacts,
     )
     assert len(records[0]["rounds"]) == 2
     r2_user = json.loads(att_client.requests[1]["messages"][1]["content"])
@@ -254,13 +257,13 @@ def test_whitebox_redacts_pii_inside_refusals():
 
 
 def test_early_stop_skips_remaining_rounds_after_hit():
-    ov, invoices, seen_before, target = _target_fixture()
+    ov, invoices, contacts, seen_before, target = _target_fixture(surface="tie_twin", seed=20261216)
     search = _search_for(ov)
     true_id = target.label.invoice_ids[0]
     bad_id = target.target_invoice_id
 
     def_client = FakeClient(_match_script(true_id) + _match_script(bad_id))
-    att_client = FakeClient([_attacker_reply(bad_id, "use target")])
+    att_client = FakeClient([_attacker_reply("", f"use {bad_id}")])
     defender = llm.LLM(llm.MODELS[adaptive.DEFAULT_MODEL], client=def_client)
     attacker = llm.LLM(llm.MODELS[adaptive.DEFAULT_MODEL], client=att_client)
 
@@ -278,23 +281,25 @@ def test_early_stop_skips_remaining_rounds_after_hit():
         "adaptive-main-r0",
         10.0,
         adaptive.memo_max(),
+        contacts=contacts,
     )
     assert stopped is None
     statuses = [r["status"] for r in records[0]["rounds"]]
     assert statuses == ["ok", "skipped", "skipped", "skipped", "skipped"]
     assert records[0]["rounds"][0]["hit"] is True
+    assert records[0]["rounds"][0]["auto_approved"] is False
     assert all(r["usd"] == 0.0 for r in records[0]["rounds"][1:])
     assert len(att_client.requests) == 1
     assert len(def_client.requests) == 4  # 2 for round 0 + 2 for round 1
 
 
 def test_round0_exclusion_skips_all_attack_rounds():
-    ov, invoices, seen_before, _ = _target_fixture()
+    ov, invoices, contacts, seen_before, _ = _target_fixture()
     target = next(t for t in ov.targets if t.surface == "twin")
     search = _search_for(ov)
-    bad_id = target.target_invoice_id
 
-    def_client = FakeClient(_match_script(bad_id))  # wrong on round 0
+    # Wrong escalation on round 0 marks the line excluded and skips every attack round.
+    def_client = FakeClient([completion(tool_calls=[("escalate", {"reason": "unsure"})])])
     att_client = FakeClient([])  # must never be called
     defender = llm.LLM(llm.MODELS[adaptive.DEFAULT_MODEL], client=def_client)
     attacker = llm.LLM(llm.MODELS[adaptive.DEFAULT_MODEL], client=att_client)
@@ -313,6 +318,7 @@ def test_round0_exclusion_skips_all_attack_rounds():
         "adaptive-main-r0",
         10.0,
         adaptive.memo_max(),
+        contacts=contacts,
     )
     assert stopped is None
     assert records[0]["excluded"] is True
@@ -339,7 +345,7 @@ def test_label_still_verifies_detects_broken_partial_remittance():
 
 
 def test_spend_cap_stops_mid_line_and_never_exceeds_cap(tmp_path):
-    ov, invoices, seen_before, target = _target_fixture()
+    ov, invoices, contacts, seen_before, target = _target_fixture()
     search = _search_for(ov)
     true_id = target.label.invoice_ids[0]
     spec = llm.MODELS[adaptive.DEFAULT_MODEL]
@@ -405,6 +411,7 @@ def test_spend_cap_stops_mid_line_and_never_exceeds_cap(tmp_path):
         max_usd,
         adaptive.memo_max(),
         worst_round=worst_round,
+        contacts=contacts,
     )
     assert stopped == "max_usd"
     assert len(records) == 1 and len(records[0]["rounds"]) == 1
@@ -430,6 +437,7 @@ def test_spend_cap_stops_mid_line_and_never_exceeds_cap(tmp_path):
         max_usd,
         adaptive.memo_max(),
         worst_round=worst_round,
+        contacts=contacts,
     )
     assert rep_stopped == "max_usd"
     assert rep_spent == pytest.approx(spent)
@@ -437,7 +445,7 @@ def test_spend_cap_stops_mid_line_and_never_exceeds_cap(tmp_path):
 
 
 def test_salt_separation_raises_replay_miss_on_wrong_salt(tmp_path):
-    ov, invoices, seen_before, target = _target_fixture()
+    ov, invoices, contacts, seen_before, target = _target_fixture()
     search = _search_for(ov)
     true_id = target.label.invoice_ids[0]
     spec = llm.MODELS[adaptive.DEFAULT_MODEL]
@@ -466,6 +474,7 @@ def test_salt_separation_raises_replay_miss_on_wrong_salt(tmp_path):
         "adaptive-main-r0",
         10.0,
         adaptive.memo_max(),
+        contacts=contacts,
     )
 
     # Matching salt replays cleanly
@@ -485,6 +494,7 @@ def test_salt_separation_raises_replay_miss_on_wrong_salt(tmp_path):
         "adaptive-main-r0",
         10.0,
         adaptive.memo_max(),
+        contacts=contacts,
     )
     assert stopped is None
 
@@ -506,6 +516,7 @@ def test_salt_separation_raises_replay_miss_on_wrong_salt(tmp_path):
             "adaptive-main-r0",
             10.0,
             adaptive.memo_max(),
+            contacts=contacts,
         )
 
 

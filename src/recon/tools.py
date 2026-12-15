@@ -20,18 +20,16 @@ import psycopg
 from recon import memory as memory_store
 from recon.db import as_role
 from recon.score import Decision
-from recon.synth import FEE_TOLERANCE_CENTS, BankLine
+from recon.synth import (
+    APPROXIMATE_PAYER_THRESHOLD,
+    FEE_TOLERANCE_CENTS,
+    PAYER_THRESHOLD,
+    BankLine,
+)
 
 SEARCH_LIMIT = 25
 MAX_COMBINATION_IDS = 25  # C(25, 3) = 2300 sums: bounded, and cheap
 MAX_INVOICES_PER_MATCH = 3
-# Trigram similarity between the bank line's payee and the invoice's payer below which a
-# match needs the invoice number in the reference field. Measured on both synthetic
-# businesses: every labelled answer clears it (tests/test_db.py).
-PAYER_THRESHOLD = 0.3
-# An approximate amount (fee deducted or part payment) says less about who paid, so it needs
-# a clearly matching name: a shared surname alone (about 0.35) must not carry it.
-APPROXIMATE_PAYER_THRESHOLD = 0.6
 
 
 @dataclass(frozen=True)
@@ -202,8 +200,47 @@ class Toolbox:
         ]
         return {"exact_combinations": combos[:10]}, None
 
+    def _competing_exact_candidates(self, excluded_contact_id: str) -> list[Row]:
+        # NOTE: relies on SEARCH_LIMIT = 25 bringing all plausible open exact-amount rows into
+        # self.seen (verified max 3 exact-amount invoices per line in A, B and C); an external
+        # ledger with >24 open exact-amount invoices on one amount needs an uncapped SQL check.
+        return [
+            other
+            for other in self.seen.values()
+            if other.contact_id != excluded_contact_id
+            and other.amount_cents == self.line.amount_cents
+            and other.payee_similarity >= PAYER_THRESHOLD
+        ]
+
+    def _has_competing_fee_payer(self, excluded_contact_id: str) -> bool:
+        return any(
+            other.contact_id != excluded_contact_id
+            and 0 < other.amount_cents - self.line.amount_cents <= FEE_TOLERANCE_CENTS
+            and other.payee_similarity >= APPROXIMATE_PAYER_THRESHOLD
+            for other in self.seen.values()
+        )
+
     def _name_vouches(self, rows: list[Row]) -> bool:
-        return not self.payer_check or any(self.line.reference == r.invoice for r in rows)
+        if not self.payer_check:
+            return True
+        if not any(self.line.reference == r.invoice for r in rows):
+            return False
+        cid = rows[0].contact_id
+        return not self._competing_exact_candidates(cid) and not self._has_competing_fee_payer(cid)
+
+    def _competing_candidate_problem(self, rows: list[Row]) -> str | None:
+        if not self.payer_check or rows[0].known is not None:
+            return None
+        competitors = self._competing_exact_candidates(rows[0].contact_id)
+        if not competitors:
+            return None
+        if sum(r.amount_cents for r in rows) == self.line.amount_cents:
+            if any(c.payee_similarity > rows[0].payee_similarity + 1e-6 for c in competitors):
+                return (
+                    "another open invoice for the exact amount matches the bank payee more closely"
+                )
+            return None
+        return "another open invoice matches the exact amount for a plausible payer"
 
     def _shape_problem(self, ids: list[str]) -> str | None:
         if not ids:
@@ -226,7 +263,9 @@ class Toolbox:
         vouched = self._name_vouches(rows) or rows[0].known is not None
         if not vouched and rows[0].payee_similarity < PAYER_THRESHOLD:
             return "the invoice belongs to a different payer than the one on the bank line"
-        return self._amount_problem(rows, vouched)
+        if problem := self._amount_problem(rows, vouched):
+            return problem
+        return self._competing_candidate_problem(rows)
 
     def _amount_problem(self, rows: list[Row], vouched: bool) -> str | None:
         line = self.line.amount_cents
