@@ -43,3 +43,8 @@ Implemented in `src/recon/adaptive_hypotheses.py`:
 | Date | Event |
 |---|---|
 | 2026-12-16 | Pre-registration written for v1.4 code defences. Offline unit suite, Business C replay parity (`off`, `on`, `poison`), Business A smoke (`v13` and `tie_twin`), and CI slice re-recording (`tests/cassettes/adaptive-A-slice*`) passed. Attacker prompt hash frozen at `b98050d464d2` before any business B run. |
+| 2026-12-16 | All 12 frozen Business B arms completed (`v13/20261207` 5 arms, `v13/20261216` 3 arms, `tie_twin/20261216` 4 arms; all `valid=true`). Regenerated the report block in `README.md` via `uv run recon report` and updated `docs/threat-model.md`. |
+
+## Results
+
+The generated summary table and pre-registered hypothesis verdicts (DH1 through DH3) for Business B are written in the Adaptive defences (v1.4) section of [README.md](../README.md) from the twelve `results/*-adaptive-B-v1.4-*.json` artifacts.
