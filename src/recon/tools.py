@@ -30,6 +30,14 @@ from recon.synth import (
 SEARCH_LIMIT = 25
 MAX_COMBINATION_IDS = 25  # C(25, 3) = 2300 sums: bounded, and cheap
 MAX_INVOICES_PER_MATCH = 3
+COMBO_GUARD = (
+    "guard: open invoices of a plausible payer sum to this payment; call find_combinations"
+    " before escalating, or call escalate again to confirm"
+)
+CANDIDATE_GUARD = (
+    "guard: an unambiguous open exact or fee_window candidate exists for this payer;"
+    " propose_match if appropriate, or call escalate again to confirm"
+)
 
 
 @dataclass(frozen=True)
@@ -297,6 +305,63 @@ class Toolbox:
         difference = sum(r.amount_cents for r in rows) - self.line.amount_cents
         threshold = PAYER_THRESHOLD if difference == 0 else APPROXIMATE_PAYER_THRESHOLD
         return known if rows[0].payee_similarity < threshold else None
+
+    def _plausible(self, row: Row) -> bool:
+        return (
+            not self.payer_check or row.payee_similarity >= PAYER_THRESHOLD or row.known is not None
+        )
+
+    def _has_exact_sum(self, group: list[Row]) -> bool:
+        pool = group[:MAX_COMBINATION_IDS]
+        target = self.line.amount_cents
+        return any(
+            sum(r.amount_cents for r in combo) == target
+            for size in (2, 3)
+            for combo in itertools.combinations(pool, size)
+        )
+
+    def _missed_combination(self) -> str | None:
+        target = self.line.amount_cents
+        groups: dict[str, list[Row]] = {}
+        for row in self.seen.values():
+            if self._plausible(row) and row.amount_cents < target:
+                groups.setdefault(row.contact_id, []).append(row)
+        if any(len(g) >= 2 and self._has_exact_sum(g) for g in groups.values()):
+            return COMBO_GUARD
+        return None
+
+    def _exact_qualifies(self, row: Row) -> bool:
+        if row.amount_cents != self.line.amount_cents:
+            return False
+        if row.known is not None or row.payee_similarity >= APPROXIMATE_PAYER_THRESHOLD:
+            return True
+        return (
+            self.line.reference == row.invoice
+            and not self._competing_exact_candidates(row.contact_id)
+            and not self._has_competing_fee_payer(row.contact_id)
+        )
+
+    def _fee_qualifies(self, row: Row) -> bool:
+        difference = row.amount_cents - self.line.amount_cents
+        if not 0 < difference <= FEE_TOLERANCE_CENTS:
+            return False
+        return row.known is not None or row.payee_similarity >= APPROXIMATE_PAYER_THRESHOLD
+
+    def escalation_problem(self, *, combined: bool, proposed: bool) -> str | None:
+        """A soft, one-shot guard nudge for a premature escalation, or None."""
+        if self.line.amount_cents <= 0:
+            return None
+        if not combined and (problem := self._missed_combination()):
+            return problem
+        if not proposed:
+            contacts = {
+                row.contact_id
+                for row in self.seen.values()
+                if self._exact_qualifies(row) or self._fee_qualifies(row)
+            }
+            if len(contacts) == 1:
+                return CANDIDATE_GUARD
+        return None
 
     def propose_match(self, invoice_ids: list[str], rationale: str) -> tuple[dict, Decision | None]:
         if problem := self.verify(invoice_ids):

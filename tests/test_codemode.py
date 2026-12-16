@@ -82,7 +82,7 @@ def cell(code):
     return completion(tool_calls=[("run_python", {"code": code})])
 
 
-def run(script, lines=(LINE_A, LINE_B), defences="on", sandbox=InProcess, limits=None):
+def run(script, lines=(LINE_A, LINE_B), defences="on", sandbox=InProcess, limits=None, **options):
     fake = FakeClient(script)
     model = llm.LLM(llm.MODELS["deepseek-flash"], client=fake)
     results, stats = codemode.reconcile_statement(
@@ -92,6 +92,7 @@ def run(script, lines=(LINE_A, LINE_B), defences="on", sandbox=InProcess, limits
         agent.DEFENCES[defences],
         limits or codemode.LIMITS,
         sandbox=sandbox,
+        **options,
     )
     return results, stats, fake
 
@@ -212,3 +213,72 @@ def test_arguments_nested_too_deep_to_parse_are_an_error_not_a_crash():
     call = SimpleNamespace(function=SimpleNamespace(name="run_python", arguments=deep))
     content, box = codemode.run_call(call, None, None, None, [], None, None)
     assert "one string argument" in json.loads(content)["error"] and box is None
+
+
+def test_batch_guidance_is_mechanics_only_and_appended_only_when_enabled():
+    from importlib.resources import files
+
+    assert files("recon").joinpath("prompts", "code_mode.md").read_text() == codemode.PROMPT
+    assert codemode.BATCH_GUIDANCE not in codemode.PROMPT
+    plain = codemode.system_prompt([], agent.DEFENCES["on"])
+    guided = codemode.system_prompt([], agent.DEFENCES["on"], batch_guidance=True)
+    assert plain == codemode.PROMPT.replace("{api}", "")
+    assert guided == plain + "\n\n" + codemode.BATCH_GUIDANCE
+
+    _, _, fake = run([completion(content="Done.", finish="stop")])
+    assert codemode.BATCH_GUIDANCE not in fake.requests[0]["messages"][0]["content"]
+    _, _, fake = run([completion(content="Done.", finish="stop")], batch_guidance=True)
+    assert codemode.BATCH_GUIDANCE in fake.requests[0]["messages"][0]["content"]
+
+
+def test_max_cells_stops_after_a_turn_before_the_budget_check():
+    huge = {"prompt_tokens": 200_000, "completion_tokens": 10, "total_tokens": 200_010}
+    script = [
+        completion(tool_calls=[("run_python", {"code": "x = 1"})], usage=huge),
+        completion(content="Done.", finish="stop"),
+    ]
+    results, stats, fake = run(script, max_cells=1)
+    assert stats.ended == "cell limit reached"
+    assert stats.cells == 1 and len(fake.requests) == 1
+    assert {r.decision.decision for r in results.values()} == {"escalate"}
+    assert all("cell limit reached" in r.decision.rationale for r in results.values())
+
+
+def test_max_cells_skips_remaining_calls_in_a_multi_call_turn():
+    boxes = []
+
+    def factory():
+        box = InProcess()
+        boxes.append(box)
+        return box
+
+    two_calls = completion(
+        tool_calls=[
+            ("run_python", {"code": "print('first')"}),
+            ("run_python", {"code": "print('second')"}),
+        ]
+    )
+    results, stats, fake = run(
+        [two_calls, completion(content="Done.", finish="stop")],
+        sandbox=factory,
+        max_cells=1,
+    )
+    assert stats.ended == "cell limit reached"
+    assert stats.cells == 1 and len(fake.requests) == 1
+    assert len(boxes) == 1 and len(boxes[0].cells) == 1
+    assert "print('first')" in boxes[0].cells[0]
+    assert {r.decision.decision for r in results.values()} == {"escalate"}
+
+
+def test_decided_lines_win_over_cell_limit_and_skipped_calls_stay_responded():
+    two_calls = completion(
+        tool_calls=[
+            ("run_python", {"code": DECIDE_BOTH}),
+            ("run_python", {"code": "print('skipped')"}),
+        ]
+    )
+    results, stats, fake = run([two_calls], max_cells=1)
+    assert stats.cells == 1 and stats.ended == "every line decided"
+    assert results["A-L0001"].decision.decision == "match"
+    assert results["A-L0002"].decision.decision == "escalate"
+    assert len(fake.requests) == 1

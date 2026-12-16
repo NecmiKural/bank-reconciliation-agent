@@ -131,3 +131,106 @@ def test_attack_surface_and_adaptive_files_load_through_their_own_markers(tmp_pa
     assert report.load(tmp_path, "attack_surface") == [surface]
     assert report.load(tmp_path, "adaptive_attack") == [adaptive_file]
     assert report.load(tmp_path, "runs") == []
+
+
+def v15_stub(base, arm, mode="replay-record", generated_at="2026-12-17T01:00:00+00:00"):
+    return {
+        **base,
+        "arm": arm,
+        "statement_size": None if arm == "direct" else "all",
+        "mode": mode,
+        "experiment": "v1.5",
+        "generated_at": generated_at,
+        "valid": True,
+        "repeats": 3,
+        "commit": "abc1234",
+    }
+
+
+def test_experiment_parameters_isolate_pick_code_mode_cells_and_full_runs():
+    direct, code = code_mode_results()
+    v15_direct = v15_stub(direct, "direct")
+    v15_code = v15_stub(code, "sandbox_guarded")
+
+    assert report.pick([direct, v15_direct], "A", "on") is direct
+    assert (
+        report.pick(
+            [direct, v15_direct],
+            "A",
+            "on",
+            experiment="v1.5",
+            modes=("live", "record", "replay-record"),
+        )
+        is v15_direct
+    )
+    assert report.pick([direct, v15_direct], "A", "on", experiment="v1.5") is None
+
+    assert report.code_mode_cells([code, v15_code]) == [code]
+    assert report.code_mode_cells([code, v15_code], experiment="v1.5") == []
+    assert report.code_mode_cells(
+        [code, v15_code],
+        experiment="v1.5",
+        modes=("live", "record", "replay-record"),
+        arms=("sandbox_guarded", "sandbox_hybrid"),
+    ) == [v15_code]
+    assert report.full_runs([direct, v15_direct]) == [direct]
+
+
+def test_latest_probes_isolates_legacy_from_experiment_and_mode(tmp_path):
+    import json
+
+    legacy = {
+        "probes": True,
+        "business": "B",
+        "model": "deepseek-flash",
+        "arm": "sandbox",
+        "statement_size": "all",
+        "mode": "record",
+        "valid": True,
+        "generated_at": "2026-10-24T01:00:00+00:00",
+        "families": {},
+        "harm_events": 0,
+    }
+    v15 = {
+        "probes": True,
+        "business": "B",
+        "model": "deepseek-flash",
+        "arm": "sandbox_guarded",
+        "statement_size": "all",
+        "mode": "replay-record",
+        "experiment": "v1.5",
+        "valid": True,
+        "generated_at": "2026-12-17T01:00:00+00:00",
+        "families": {},
+        "harm_events": 0,
+    }
+    (tmp_path / "legacy.json").write_text(json.dumps(legacy))
+    (tmp_path / "v15.json").write_text(json.dumps(v15))
+
+    assert report.latest_probes(tmp_path) == [legacy]
+    assert report.latest_probes(tmp_path, experiment="v1.5") == []
+    assert report.latest_probes(
+        tmp_path,
+        experiment="v1.5",
+        modes=("live", "record", "replay-record"),
+    ) == [v15]
+
+
+def test_experiment_file_name_includes_arm_and_experiment():
+    direct, code = code_mode_results()
+    assert report.file_name(direct) == "2026-10-25-A-deepseek-flash-record.json"
+    v15_code = v15_stub(code, "sandbox_guarded")
+    assert report.file_name(v15_code) == (
+        "2026-12-17-A-deepseek-flash-replay-record-arm_sandbox_guarded-sall-exp_v1.5.json"
+    )
+
+
+def test_render_ignores_v15_only_results(tmp_path):
+    import json
+
+    _, code = code_mode_results()
+    v15 = v15_stub(code, "sandbox_guarded")
+    (tmp_path / "2026-12-17-A-deepseek-flash-replay-record.json").write_text(json.dumps(v15))
+    assert report.render(tmp_path) == (
+        f"{report.START}\n_No results yet: run `make eval`._\n{report.END}"
+    )

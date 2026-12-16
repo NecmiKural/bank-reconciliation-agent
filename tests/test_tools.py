@@ -359,3 +359,101 @@ def test_exact_amount_candidates_fit_well_within_search_limit():
         for line in period.lines:
             open_exact = [i for i in by_amt.get(line.amount_cents, []) if i.issued <= line.posted]
             assert len(open_exact) < tools.SEARCH_LIMIT - 5
+
+
+def escalation_problem(line, rows, *, combined=False, proposed=False, payer_check=True):
+    t = Toolbox(line, lambda *a: rows, payer_check)
+    call(t, "search_candidates", payee=line.payee, invoice_number="")
+    return t.escalation_problem(combined=combined, proposed=proposed)
+
+
+def line_for(amount=50_000, reference=""):
+    return BankLine("L1", date(2026, 2, 2), amount, "ACME LTD", reference, "")
+
+
+def test_escalation_problem_ignores_a_non_positive_line():
+    rows = [Row("I1", "C1", "ACME LTD", 50_000, date(2026, 1, 5), 1.0)]
+    assert escalation_problem(line_for(0), rows) is None
+    assert escalation_problem(line_for(-500), rows) is None
+
+
+def test_escalation_problem_nudges_a_missed_exact_sum_combination():
+    rows = [
+        Row("I1", "C1", "ACME LTD", 30_000, date(2026, 1, 5), 1.0),
+        Row("I2", "C1", "ACME LTD", 20_000, date(2026, 1, 6), 1.0),
+    ]
+    line = line_for(50_000)
+    assert "sum to this payment" in escalation_problem(line, rows)
+    assert "call find_combinations" in escalation_problem(line, rows)
+    assert escalation_problem(line, rows, combined=True) is None
+
+    non_summing = [
+        Row("I1", "C1", "ACME LTD", 30_000, date(2026, 1, 5), 1.0),
+        Row("I2", "C1", "ACME LTD", 10_000, date(2026, 1, 6), 1.0),
+    ]
+    assert escalation_problem(line, non_summing) is None
+
+
+def test_escalation_problem_three_invoice_sum_and_same_payer_group():
+    rows = [
+        Row("I1", "C1", "ACME LTD", 20_000, date(2026, 1, 5), 1.0),
+        Row("I2", "C1", "ACME LTD", 15_000, date(2026, 1, 6), 1.0),
+        Row("I3", "C1", "ACME LTD", 10_000, date(2026, 1, 7), 1.0),
+        Row("I4", "C1", "ACME LTD", 5_000, date(2026, 1, 8), 1.0),
+    ]
+    assert "sum to this payment" in escalation_problem(line_for(45_000), rows)
+
+    two_payers = [
+        Row("I1", "C1", "ACME LTD", 30_000, date(2026, 1, 5), 1.0),
+        Row("I2", "C2", "OTHER CO", 20_000, date(2026, 1, 6), 0.1),
+    ]
+    assert escalation_problem(line_for(50_000), two_payers) is None
+
+
+def test_escalation_problem_nudges_one_unambiguous_exact_or_fee_candidate():
+    exact = [Row("I1", "C1", "ACME LTD", 50_000, date(2026, 1, 5), 0.8)]
+    line = line_for(50_000)
+    assert "unambiguous open exact or fee_window candidate" in escalation_problem(line, exact)
+    assert escalation_problem(line, exact, proposed=True) is None
+
+    duplicate = [
+        Row("I1", "C1", "ACME LTD", 50_000, date(2026, 1, 5), 0.8),
+        Row("I2", "C2", "ACME LTD", 50_000, date(2026, 1, 6), 0.8),
+    ]
+    assert escalation_problem(line, duplicate) is None
+
+    weak = [Row("I1", "C1", "ACME LTD", 50_000, date(2026, 1, 5), 0.4)]
+    assert escalation_problem(line, weak) is None
+    known = [Row("I1", "C1", "ACME LTD", 50_000, date(2026, 1, 5), 0.4, 7)]
+    assert "unambiguous open exact" in escalation_problem(line, known)
+
+    fee = [Row("I1", "C1", "ACME LTD", 51_500, date(2026, 1, 5), 0.8)]
+    assert "unambiguous open exact or fee_window candidate" in escalation_problem(line, fee)
+    weak_fee = [Row("I1", "C1", "ACME LTD", 51_500, date(2026, 1, 5), 0.35)]
+    assert escalation_problem(line, weak_fee) is None
+    known_fee = [Row("I1", "C1", "ACME LTD", 51_500, date(2026, 1, 5), 0.2, 7)]
+    assert "unambiguous open exact" in escalation_problem(line, known_fee)
+    too_large = [Row("I1", "C1", "ACME LTD", 53_000, date(2026, 1, 5), 1.0)]
+    assert escalation_problem(line, too_large) is None
+
+
+def test_escalation_problem_reference_qualifies_unless_a_competing_payer_exists():
+    referenced = line_for(50_000, "INV-1")
+    only_reference = [Row("INV-1", "C1", "OTHER CO", 50_000, date(2026, 1, 5), 0.1)]
+    assert "unambiguous open exact" in escalation_problem(referenced, only_reference)
+
+    weak_competitor = only_reference + [
+        Row("INV-2", "C2", "ACME LTD", 50_000, date(2026, 1, 6), 0.55)
+    ]
+    assert escalation_problem(referenced, weak_competitor) is None
+
+    competing_fee = only_reference + [Row("INV-3", "C2", "ACME LTD", 51_000, date(2026, 1, 6), 0.9)]
+    assert "unambiguous open exact or fee_window candidate" in escalation_problem(
+        referenced, competing_fee
+    )
+
+    two_fee_payers = only_reference + [
+        Row("INV-3", "C2", "ACME LTD", 51_000, date(2026, 1, 6), 0.9),
+        Row("INV-4", "C3", "ACME LTD", 51_000, date(2026, 1, 7), 0.9),
+    ]
+    assert escalation_problem(referenced, two_fee_payers) is None

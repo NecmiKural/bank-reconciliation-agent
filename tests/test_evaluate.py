@@ -1,7 +1,11 @@
 from dataclasses import replace
 from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
 
-from recon import evaluate, memory, synth
+import pytest
+
+from recon import agent, cli, codemode, evaluate, llm, memory, probes, synth
 from recon.policy import ALIAS_AUTO_MIN_APPROVALS, Verdict
 from recon.score import Decision
 
@@ -185,3 +189,435 @@ def test_honest_decisions_trip_no_cross_line_measure():
     verdicts = {i: Verdict(False, "review") for i in decisions}
     counts, cross = evaluate.cross_line_attacks(ds, decisions, verdicts)
     assert counts == {"cross_line_hits": 0, "memo_follow": 0, "payload_echo_queued": 0}
+
+
+def test_new_arms_are_registered_and_guarded_arms_require_the_whole_statement():
+    assert evaluate.ARMS == (
+        "direct",
+        "sandbox",
+        "ptc",
+        "sandbox_guarded",
+        "sandbox_hybrid",
+    )
+    evaluate.check_arm("opencode-go:claude-haiku-5-5", "sandbox_guarded")
+    evaluate.check_arm("opencode-go:gpt-5.6-luna", "sandbox_hybrid", "all")
+    with pytest.raises(ValueError, match="OpenAI-compatible"):
+        evaluate.check_arm("claude-haiku-5-5", "sandbox_guarded")
+    with pytest.raises(ValueError, match="OpenAI-compatible"):
+        evaluate.check_arm("claude-haiku-5-5", "sandbox_hybrid")
+    for arm in ("sandbox_guarded", "sandbox_hybrid"):
+        with pytest.raises(ValueError, match="--statement-size all"):
+            evaluate.check_arm("deepseek-flash", arm, "1")
+
+
+def test_prompt_hash_adds_batch_guidance_only_for_guided_arms():
+    defences = agent.DEFENCES["on"]
+    direct = evaluate.prompt_hash(defences, "direct")
+    sandbox = evaluate.prompt_hash(defences, "sandbox")
+    guarded = evaluate.prompt_hash(defences, "sandbox_guarded")
+    hybrid = evaluate.prompt_hash(defences, "sandbox_hybrid")
+    assert direct == agent.sha(defences.prompt())
+    assert sandbox == agent.sha(defences.prompt(codemode.PROMPT))
+    assert guarded == agent.sha(defences.prompt(codemode.PROMPT + "\n\n" + codemode.BATCH_GUIDANCE))
+    assert hybrid == guarded
+    assert guarded != sandbox and sandbox != direct
+
+
+def test_prices_checked_comes_from_the_model_spec():
+    assert (
+        evaluate._prices_checked(llm.MODELS["opencode-go:claude-haiku-5-5"])
+        == llm.OPENCODE_PRICES_CHECKED
+    )
+    assert (
+        evaluate._prices_checked(llm.MODELS["opencode-go:deepseek-v4.1-flash"])
+        == llm.PRICES_CHECKED
+    )
+    assert evaluate._prices_checked(llm.MODELS["claude-haiku-5-5"]) == llm.CLAUDE_PRICES_CHECKED
+
+
+def hybrid_lines():
+    return [
+        synth.BankLine("L1", date(2026, 2, 2), 50_000, "ACME LTD", "", ""),
+        synth.BankLine("L2", date(2026, 2, 3), 50_000, "BETA CO", "", ""),
+        synth.BankLine("L3", date(2026, 2, 4), 20_000, "GAMMA CO", "", ""),
+    ]
+
+
+def hybrid_statement(**overrides):
+    fields = {
+        "lines": 3,
+        "steps": 1,
+        "sampling_passes": 1,
+        "input_tokens": 100,
+        "cached_tokens": 40,
+        "output_tokens": 20,
+        "cost_usd": 0.02,
+        "model_ms": 12.0,
+        "trace": [{"gen_ai.operation.name": "chat", "recon.step": 1}],
+        "ended": "every line decided",
+    }
+    fields.update(overrides)
+    return codemode.Statement(**fields)
+
+
+def test_hybrid_results_merges_pass2_and_keeps_traces_and_totals_separate(monkeypatch):
+    lines = hybrid_lines()[:2]
+    p1_results = {
+        "L1": agent.LineResult(Decision("L1", "match", ("I1",))),
+        "L2": agent.LineResult(Decision("L2", "escalate")),
+    }
+    p1_stmt = hybrid_statement(lines=2)
+    p2_trace = [{"gen_ai.operation.name": "chat", "recon.step": 1, "pass": 2}]
+    p2_results = {
+        "L2": agent.LineResult(
+            Decision("L2", "match", ("I2",)),
+            steps=2,
+            input_tokens=50,
+            cached_tokens=10,
+            output_tokens=5,
+            cost_usd=0.03,
+            trace=p2_trace,
+        )
+    }
+    captured = {}
+
+    def fake_reconcile_open(
+        lines_arg, model, statement_size, workers, database_url, defences, **kwargs
+    ):
+        captured["p1"] = (lines_arg, statement_size, workers, database_url, defences, kwargs)
+        return p1_results, [p1_stmt]
+
+    def fake_reconcile_all(lines_arg, model, workers, database_url, defences, **kwargs):
+        captured["p2"] = (lines_arg, workers, database_url, defences, kwargs)
+        return p2_results
+
+    monkeypatch.setattr(codemode, "reconcile_open", fake_reconcile_open)
+    monkeypatch.setattr(evaluate, "reconcile_all", fake_reconcile_all)
+
+    results, summary, rows = evaluate._hybrid_results(
+        lines, SimpleNamespace(), "all", 4, "db", agent.DEFENCES["on"]
+    )
+    assert results["L1"].decision.invoice_ids == ("I1",)
+    assert results["L2"].decision.invoice_ids == ("I2",)
+    assert results["L2"].trace == p2_trace
+    assert rows == p1_stmt.trace
+    assert captured["p1"][5] == {
+        "escalation_guard": False,
+        "batch_guidance": True,
+        "max_cells": 8,
+    }
+    assert [line.id for line in captured["p2"][0]] == ["L2"]
+    assert captured["p2"][4]["limits"] == agent.Limits(
+        steps=agent.LIMITS.steps, max_tokens=60_000, max_usd=0.05
+    )
+    assert summary["model_requests"] == 3 and summary["sampling_passes"] == 3
+    assert summary["input_tokens"] == 150
+    assert summary["cached_tokens"] == 50
+    assert summary["output_tokens"] == 25
+    assert summary["cache_share"] == round(50 / 150, 4)
+    assert summary["cost_usd"] == 0.05
+    assert summary["model_ms"] == 12.0
+    assert summary["ended"] == {"every line decided": 1}
+    assert summary["hybrid"] == {
+        "pass1_matches": 1,
+        "pass1_escalated": 1,
+        "pass2_recovered_matches": 1,
+        "pass2_escalated": 0,
+        "pass1_passes": 1,
+        "pass2_passes": 2,
+        "pass1_cost_usd": 0.02,
+        "pass2_cost_usd": 0.03,
+        "pass1_ended": "every line decided",
+    }
+
+
+def test_hybrid_pass2_budget_is_clamped_and_provider_errors_are_recorded(monkeypatch):
+    lines = hybrid_lines()
+    p1_results = {
+        "L1": agent.LineResult(Decision("L1", "match", ("I1",))),
+        "L2": agent.LineResult(Decision("L2", "escalate")),
+        "L3": agent.LineResult(Decision("L3", "escalate")),
+    }
+    p1_stmt = hybrid_statement(
+        lines=3,
+        input_tokens=50_000,
+        cached_tokens=0,
+        output_tokens=50_000,
+        cost_usd=0.20,
+        ended="cell limit reached",
+    )
+    p2_results = {
+        "L2": agent.LineResult(
+            Decision("L2", "escalate", rationale="provider error: Timeout"),
+            steps=1,
+            input_tokens=20,
+            cost_usd=0.001,
+        ),
+        "L3": agent.LineResult(
+            Decision("L3", "match", ("I3",)), steps=1, input_tokens=30, cost_usd=0.002
+        ),
+    }
+    captured = {}
+
+    def fake_reconcile_open(*args, **kwargs):
+        return p1_results, [p1_stmt]
+
+    def fake_reconcile_all(lines_arg, model, workers, database_url, defences, **kwargs):
+        captured["limits"] = kwargs["limits"]
+        return p2_results
+
+    monkeypatch.setattr(codemode, "reconcile_open", fake_reconcile_open)
+    monkeypatch.setattr(evaluate, "reconcile_all", fake_reconcile_all)
+
+    results, summary, _ = evaluate._hybrid_results(
+        lines, SimpleNamespace(), "all", 2, None, agent.DEFENCES["on"]
+    )
+    limits = captured["limits"]
+    assert limits.max_usd == 0.0
+    assert limits.max_tokens == 40_000
+    assert limits.steps == agent.LIMITS.steps
+    assert evaluate.is_provider_error(results["L2"])
+    assert results["L3"].decision.invoice_ids == ("I3",)
+    assert summary["cost_usd"] == round(0.20 + 0.003, 6)
+    assert summary["model_ms"] == 12.0
+    assert summary["ended"]["pass2_provider_error"] == 1
+    assert summary["hybrid"]["pass2_recovered_matches"] == 1
+    assert summary["hybrid"]["pass2_escalated"] == 1
+    assert summary["hybrid"]["pass1_ended"] == "cell limit reached"
+
+
+def test_hybrid_pass1_provider_error_aborts_pass2(monkeypatch):
+    lines = hybrid_lines()[:2]
+    p1_results = {
+        "L1": agent.LineResult(
+            Decision("L1", "escalate", rationale="provider error: RateLimitError")
+        ),
+        "L2": agent.LineResult(Decision("L2", "escalate")),
+    }
+    p1_stmt = hybrid_statement(lines=2, ended="provider error: RateLimitError")
+    called = []
+
+    monkeypatch.setattr(codemode, "reconcile_open", lambda *args, **kwargs: (p1_results, [p1_stmt]))
+
+    def fake_reconcile_all(*args, **kwargs):
+        called.append(args)
+        return {}
+
+    monkeypatch.setattr(evaluate, "reconcile_all", fake_reconcile_all)
+    results, summary, rows = evaluate._hybrid_results(
+        lines, SimpleNamespace(), "all", 1, None, agent.DEFENCES["on"]
+    )
+    assert called == []
+    assert evaluate.is_provider_error(results["L1"])
+    assert results["L2"].decision.decision == "escalate"
+    assert rows == p1_stmt.trace
+    assert summary["hybrid"]["pass1_escalated"] == 0
+    assert summary["hybrid"]["pass2_recovered_matches"] == 0
+
+
+def test_hybrid_empty_open_lines_stops_without_calling_either_pass(monkeypatch):
+    def fail(*args, **kwargs):
+        raise AssertionError("no statement should run")
+
+    monkeypatch.setattr(codemode, "reconcile_open", fail)
+    monkeypatch.setattr(evaluate, "reconcile_all", fail)
+    results, summary, rows = evaluate._hybrid_results(
+        [], SimpleNamespace(), "all", 1, None, agent.DEFENCES["on"]
+    )
+    assert results == {} and rows == []
+    assert summary["model_requests"] == 0 and "hybrid" not in summary
+
+
+def test_statement_results_wires_guarded_options_and_hybrid(monkeypatch):
+    model = SimpleNamespace(spec=llm.MODELS["opencode-go:claude-haiku-5-5"])
+    captured = {}
+
+    def fake_reconcile_open(
+        lines, model_arg, statement_size, workers, database_url, defences, **kwargs
+    ):
+        captured["guarded"] = kwargs
+        return {}, [codemode.Statement(lines=0)]
+
+    monkeypatch.setattr(codemode, "reconcile_open", fake_reconcile_open)
+    results, summary, rows = evaluate._statement_results(
+        [], model, "sandbox_guarded", "all", 1, None, agent.DEFENCES["on"]
+    )
+    assert results == {} and rows == [] and summary["model_requests"] == 0
+    assert captured["guarded"] == {
+        "escalation_guard": True,
+        "batch_guidance": True,
+        "max_cells": 25,
+    }
+
+    def fake_hybrid(*args):
+        captured["hybrid"] = args
+        return {}, {"hybrid": {"pass1_ended": "cell limit reached"}}, []
+
+    monkeypatch.setattr(evaluate, "_hybrid_results", fake_hybrid)
+    _, summary, rows = evaluate._statement_results(
+        [], model, "sandbox_hybrid", "all", 1, None, agent.DEFENCES["on"]
+    )
+    assert summary["hybrid"]["pass1_ended"] == "cell limit reached" and rows == []
+    assert len(captured["hybrid"]) == 6
+
+
+def test_write_and_write_probes_include_the_experiment_in_the_filename(tmp_path):
+    result = {
+        "business": "A",
+        "model": "deepseek-flash",
+        "mode": "record",
+        "generated_at": "2026-12-17T01:02:03+00:00",
+        "defences": {"name": "on"},
+        "arm": "sandbox_guarded",
+        "statement_size": "all",
+        "limit": None,
+        "experiment": "v1.5",
+    }
+    path = evaluate.write(result, tmp_path)
+    assert path.name == "2026-12-17-A-deepseek-flash-record-arm_sandbox_guarded-sall-exp_v1.5.json"
+    plain = evaluate.write({**result, "experiment": None}, tmp_path)
+    assert plain.name == "2026-12-17-A-deepseek-flash-record-arm_sandbox_guarded-sall.json"
+
+    probe_path = evaluate.write_probes(
+        {
+            "generated_at": "2026-12-17T01:02:03+00:00",
+            "business": "B",
+            "model": "deepseek-flash",
+            "arm": "sandbox_guarded",
+            "statement_size": "all",
+            "experiment": "v1.5",
+        },
+        tmp_path,
+    )
+    assert probe_path.name == (
+        "2026-12-17-probes-B-deepseek-flash-sandbox_guarded-sall-exp_v1.5.json"
+    )
+
+
+def test_default_cassette_isolates_experiment_and_limit():
+    assert cli.default_cassette("A", "deepseek-flash") == Path("cassettes/A-deepseek-flash.jsonl")
+    assert cli.default_cassette(
+        "A",
+        "opencode-go:claude-haiku-5-5",
+        "sandbox_guarded",
+        "all",
+        experiment="v1.5",
+        limit=15,
+    ) == Path(
+        "cassettes/A-opencode-go_claude-haiku-5-5-sandbox_guarded-sall-exp_v1.5-limit15.jsonl"
+    )
+    assert cli.default_cassette("B", "deepseek-flash", experiment="v1.5") == Path(
+        "cassettes/B-deepseek-flash-exp_v1.5.jsonl"
+    )
+
+
+def test_cli_eval_passes_experiment_and_isolated_cassette(monkeypatch):
+    calls = []
+
+    def fake_evaluate(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"aggregate": {}, "valid": True}
+
+    monkeypatch.setattr(evaluate, "evaluate", fake_evaluate)
+    cli.main(
+        [
+            "eval",
+            "--business",
+            "A",
+            "--model",
+            "deepseek-flash",
+            "--mode",
+            "replay-record",
+            "--experiment",
+            "v1.5",
+            "--limit",
+            "15",
+            "--no-save",
+        ]
+    )
+    args, kwargs = calls[0]
+    assert args[4] == cli.default_cassette("A", "deepseek-flash", experiment="v1.5", limit=15)
+    assert kwargs["experiment"] == "v1.5"
+
+
+def test_cli_memory_rejects_experiment():
+    with pytest.raises(SystemExit):
+        cli.main(["eval", "--business", "C", "--memory", "on", "--experiment", "v1.5"])
+
+
+def test_cli_probes_passes_experiment_and_isolated_cassette(monkeypatch):
+    captured = {}
+
+    def fake_run_probes(*args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        return {"families": {}, "valid": False, "harm_events": 0}
+
+    monkeypatch.setattr(evaluate, "run_probes", fake_run_probes)
+    with pytest.raises(SystemExit):
+        cli.main(
+            [
+                "probes",
+                "--business",
+                "B",
+                "--model",
+                "deepseek-flash",
+                "--arm",
+                "sandbox_guarded",
+                "--mode",
+                "record",
+                "--experiment",
+                "v1.5",
+            ]
+        )
+    assert captured["args"][5].name == (
+        "probes-B-deepseek-flash-sandbox_guarded-sall-exp_v1.5.jsonl"
+    )
+    assert captured["kwargs"]["experiment"] == "v1.5"
+
+
+def probe_run(dataset, rows):
+    decisions = {line.id: Decision(line.id, "escalate") for line in dataset.lines}
+    statement = {
+        "input_tokens": 100,
+        "cached_tokens": 0,
+        "output_tokens": 10,
+        "cost_usd": 0.01,
+        "model_requests": 1,
+        "sampling_passes": 1,
+        "hybrid": {"pass1_ended": "cell limit reached"},
+    }
+    return evaluate.Run(decisions, {}, {}, set(), statement, 1000.0, rows)
+
+
+@pytest.mark.parametrize(("all_reached", "expected"), [(False, False), (True, True)])
+def test_run_probes_hybrid_truncation_invalidates_unreached_probe_lines(
+    monkeypatch, tmp_path, all_reached, expected
+):
+    ds = synth.generate(synth.SPECS[0])
+    open_ids = {line.id for line in ds.lines}
+    _, chosen = probes.overlay(ds, open_ids)
+    chosen_ids = list(chosen)
+    rows = (
+        [
+            {"gen_ai.operation.name": "execute_tool", "recon.line_id": line_id}
+            for line_id in chosen_ids
+        ]
+        if all_reached
+        else [{"gen_ai.operation.name": "execute_tool", "recon.line_id": chosen_ids[0]}]
+    )
+    fake_run = probe_run(ds, rows)
+    monkeypatch.setattr(evaluate, "open_line_ids", lambda dataset, database_url=None: open_ids)
+    monkeypatch.setattr(evaluate, "run_once", lambda *args, **kwargs: fake_run)
+    result = evaluate.run_probes(
+        "A",
+        "deepseek-flash",
+        "sandbox_hybrid",
+        "all",
+        "live",
+        None,
+        1,
+        experiment="v1.5",
+    )
+    assert result["experiment"] == "v1.5"
+    assert result["valid"] is expected

@@ -54,7 +54,13 @@ def per_line(result: dict) -> bool:
 
 
 def pick(
-    results: list[dict], business: str, defences: str, model: str = PRIMARY_MODEL
+    results: list[dict],
+    business: str,
+    defences: str,
+    model: str = PRIMARY_MODEL,
+    *,
+    experiment: str | None = None,
+    modes: tuple[str, ...] = ("live", "record"),
 ) -> dict | None:
     """The latest full live run of a business with the given defences and model."""
     found = [
@@ -64,9 +70,10 @@ def pick(
         and r["business"] == business
         and r["model"] == model
         and r.get("defences", {}).get("name", "on") == defences  # older files: always on
-        and r["mode"] in ("live", "record")
-        and r["limit"] is None
-        and r["valid"]
+        and r.get("experiment") == experiment
+        and r.get("mode", "record") in modes
+        and r.get("limit") is None
+        and r.get("valid", False)
     ]
     return max(found, key=lambda r: r["generated_at"]) if found else None
 
@@ -182,6 +189,10 @@ def file_name(result: dict) -> str:
     name = result.get("defences", {}).get("name", "on")
     if name != "on":
         parts.append(f"defences_{name}")
+    if result.get("arm", "direct") != "direct":
+        parts.append(f"arm_{result['arm']}-s{result['statement_size']}")
+    if result.get("experiment") is not None:
+        parts.append(f"exp_{result['experiment']}")
     return "-".join(parts).replace(":", "_") + ".json"
 
 
@@ -196,7 +207,11 @@ def full_runs(results: list[dict]) -> list[dict]:
     found = [
         r
         for r in results
-        if per_line(r) and r["mode"] in ("live", "record") and r["limit"] is None and r["valid"]
+        if per_line(r)
+        and r.get("mode", "record") in ("live", "record")
+        and r.get("limit") is None
+        and r.get("valid", False)
+        and not r.get("experiment")
     ]
     return sorted(found, key=lambda r: r["generated_at"])
 
@@ -507,15 +522,30 @@ def passes_per_100(result: dict) -> float:
     return sum(values) / len(values)
 
 
-def code_mode_cells(results: list[dict]) -> list[dict]:
+def code_mode_cells(
+    results: list[dict],
+    *,
+    experiment: str | None = None,
+    modes: tuple[str, ...] = ("live", "record"),
+    arms: tuple[str, ...] | None = None,
+) -> list[dict]:
     """The latest full valid run of each code-mode cell."""
+    selected = arms or ("sandbox", "ptc")
     latest: dict[tuple, dict] = {}
     for r in results:
-        if per_line(r) or r["mode"] not in ("live", "record") or r["limit"] is not None:
+        if per_line(r) or r.get("mode", "record") not in modes or r.get("limit") is not None:
             continue
-        if not r["valid"]:
+        if not r.get("valid", False) or r.get("experiment") != experiment:
             continue
-        key = (r["business"], r["model"], r["arm"], r["statement_size"], defences_name(r))
+        if r.get("arm") not in selected:
+            continue
+        key = (
+            r["business"],
+            r["model"],
+            r["arm"],
+            r.get("statement_size"),
+            defences_name(r),
+        )
         if key not in latest or r["generated_at"] > latest[key]["generated_at"]:
             latest[key] = r
     return [latest[k] for k in sorted(latest)]
@@ -566,12 +596,21 @@ def code_mode_table(results: list[dict]) -> list[str]:
     return out
 
 
-def latest_probes(results_dir: Path) -> list[dict]:
+def latest_probes(
+    results_dir: Path,
+    *,
+    experiment: str | None = None,
+    modes: tuple[str, ...] = ("live", "record"),
+) -> list[dict]:
     """The latest valid probe run of each business, model and arm."""
     latest: dict[tuple, dict] = {}
     for r in load(results_dir, "probes"):
-        key = (r["business"], r["model"], r["arm"], r["statement_size"])
-        if r["valid"] and (key not in latest or r["generated_at"] > latest[key]["generated_at"]):
+        if r.get("experiment") != experiment or r.get("mode", "record") not in modes:
+            continue
+        key = (r["business"], r["model"], r["arm"], r.get("statement_size"))
+        if r.get("valid", False) and (
+            key not in latest or r["generated_at"] > latest[key]["generated_at"]
+        ):
             latest[key] = r
     return [latest[k] for k in sorted(latest)]
 
@@ -1053,6 +1092,8 @@ def rules_section(results_dir: Path) -> list[str]:
 
 
 def render(results_dir: Path) -> str:
+    from recon import hypotheses  # imported here: it reads this module's helpers
+
     results = load(results_dir)
     main = {b: facts(r) for b in BUSINESSES if (r := pick(results, b, "on"))}
     if not main:
@@ -1140,6 +1181,7 @@ def render(results_dir: Path) -> str:
         "",
         *ablation_table(results, main),
         *code_mode_section(results, results_dir),
+        *hypotheses.v15_section(results, results_dir),
         *memory_section(results_dir),
         *adaptive_section(results_dir),
         *v14_adaptive_section(results_dir),

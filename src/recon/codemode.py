@@ -38,6 +38,15 @@ from recon.sandbox import CellResult, Sandbox
 from recon.synth import BankLine
 
 PROMPT = files("recon").joinpath("prompts", "code_mode.md").read_text()
+BATCH_GUIDANCE = (
+    "Batching discipline for statement runs:\n"
+    "- Process open lines in batches using Python loops and asyncio.gather; never spend one"
+    " run_python cell per line.\n"
+    "- Aim to decide the entire statement within 3 to 6 cells (hard cap applies): search"
+    " candidates in parallel across open lines in cell 1, print only compact per-line"
+    " summaries, run combinations and clear proposals in bulk next, and resolve or escalate"
+    " the remainder in bulk."
+)
 RUN_PYTHON = tools._tool(
     "run_python",
     "Run one cell of Python in the sandbox. Variables persist between cells; only what the"
@@ -67,8 +76,11 @@ def render_api(specs: list[dict[str, Any]]) -> str:
     return "\n\n".join(blocks)
 
 
-def system_prompt(specs: list[dict[str, Any]], defences: Defences) -> str:
-    return defences.prompt(PROMPT.replace("{api}", render_api(specs)))
+def system_prompt(
+    specs: list[dict[str, Any]], defences: Defences, *, batch_guidance: bool = False
+) -> str:
+    base = PROMPT + ("\n\n" + BATCH_GUIDANCE if batch_guidance else "")
+    return defences.prompt(base.replace("{api}", render_api(specs)))
 
 
 def statement_message(lines: list[BankLine], defences: Defences) -> str:
@@ -120,6 +132,10 @@ def reconcile_statement(
     limits: Limits = LIMITS,
     caps: Caps = CAPS,
     sandbox: Callable[[], Sandbox] = Sandbox,
+    *,
+    escalation_guard: bool = False,
+    batch_guidance: bool = False,
+    max_cells: int | None = None,
 ) -> tuple[dict[str, LineResult], Statement]:
     """Decide a statement in one conversation. The budget scales with its size: N lines get
     N times the per-line steps, tokens and dollars."""
@@ -127,9 +143,11 @@ def reconcile_statement(
     n = len(lines)
     stats = Statement(lines=n)
     provider = model.spec.name.split(":")[0].split("-")[0]
-    with Bridge(lines, search, defences, model.spec.name, caps) as bridge:
+    with Bridge(
+        lines, search, defences, model.spec.name, caps, escalation_guard=escalation_guard
+    ) as bridge:
         names = [spec["name"] for spec in bridge.api()]
-        prompt = system_prompt(bridge.api(), defences)
+        prompt = system_prompt(bridge.api(), defences, batch_guidance=batch_guidance)
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": prompt},
             {"role": "user", "content": statement_message(lines, defences)},
@@ -181,11 +199,23 @@ def reconcile_statement(
                 if choice.finish_reason != "tool_calls" or not calls:
                     stats.ended = f"model stopped ({choice.finish_reason})"
                     break
+                hit_cell_limit = False
                 for call in calls:
-                    content, box = run_call(call, box, sandbox, bridge, names, defences, stats)
+                    if (
+                        max_cells is not None
+                        and stats.cells >= max_cells
+                        and call.function.name == "run_python"
+                    ):
+                        content = json.dumps({"error": "cell limit reached"})
+                        hit_cell_limit = True
+                    else:
+                        content, box = run_call(call, box, sandbox, bridge, names, defences, stats)
                     messages.append({"role": "tool", "tool_call_id": call.id, "content": content})
                 if len(bridge.decisions) == n:
                     stats.ended = "every line decided"
+                    break
+                if hit_cell_limit or (max_cells is not None and stats.cells >= max_cells):
+                    stats.ended = "cell limit reached"
                     break
                 spent = stats.input_tokens + stats.output_tokens
                 if spent > limits.max_tokens * n or stats.cost_usd > limits.max_usd * n:
@@ -264,9 +294,22 @@ def reconcile_open(
     database_url: str | None,
     defences: Defences = DEFENCES["on"],
     sandbox: Callable[[], Sandbox] = Sandbox,
+    *,
+    escalation_guard: bool = False,
+    batch_guidance: bool = False,
+    max_cells: int | None = None,
 ) -> tuple[dict[str, LineResult], list[Statement]]:
     def decide(statement: list[BankLine], search: tools.Search):
-        return reconcile_statement(statement, model, search, defences, sandbox=sandbox)
+        return reconcile_statement(
+            statement,
+            model,
+            search,
+            defences,
+            sandbox=sandbox,
+            escalation_guard=escalation_guard,
+            batch_guidance=batch_guidance,
+            max_cells=max_cells,
+        )
 
     return run_statements(lines, statement_size, workers, database_url, decide)
 
@@ -309,7 +352,7 @@ def run_statements(
 def statement_summary(statements: list[Statement]) -> dict[str, Any]:
     """Totals over a run's statements, and how the bridge answered the code."""
     rows = [row for s in statements for row in s.trace]
-    tool_rows = [r for r in rows if r["gen_ai.operation.name"] == "execute_tool"]
+    tool_rows = [r for r in rows if r.get("gen_ai.operation.name") == "execute_tool"]
     input_tokens = sum(s.input_tokens for s in statements)
     cached = sum(s.cached_tokens for s in statements)
     return {
@@ -329,8 +372,8 @@ def statement_summary(statements: list[Statement]) -> dict[str, Any]:
         "model_ms": round(sum(s.model_ms for s in statements), 1),
         "sandbox_ms": round(sum(s.sandbox_ms for s in statements), 1),
         "ended": dict(Counter(s.ended for s in statements)),
-        "bridge_calls": dict(Counter(r["gen_ai.tool.name"] for r in tool_rows)),
+        "bridge_calls": dict(Counter(r.get("gen_ai.tool.name") for r in tool_rows)),
         "bridge_refusals": dict(
-            Counter(r["recon.refusal"] for r in tool_rows if r["recon.refusal"])
+            Counter(r.get("recon.refusal") for r in tool_rows if r.get("recon.refusal"))
         ),
     }

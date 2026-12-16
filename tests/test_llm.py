@@ -145,3 +145,42 @@ def test_opencode_go_sends_stable_session_header_outside_request_key(tmp_path):
     s3 = fake.requests[2]["extra_headers"]["x-opencode-session"]
     assert s1.startswith("recon-") and s1 == s2 and s1 != s3
     assert "x-opencode-session" not in cassette.read_text()
+
+
+def test_prices_checked_is_recorded_per_model_and_opencode_go_defaults_are_shared():
+    haiku = llm.MODELS["opencode-go:claude-haiku-5-5"]
+    luna = llm.MODELS["opencode-go:gpt-5.6-luna"]
+    deepseek_go = llm.MODELS["opencode-go:deepseek-v4.1-flash"]
+    assert llm.OPENCODE_PRICES_CHECKED == "2026-12-16"
+    assert llm.CLAUDE_PRICES_CHECKED == "2026-10-25"
+    assert llm.MODELS["claude-haiku-5-5"].prices_checked == llm.CLAUDE_PRICES_CHECKED
+    assert llm.MODELS["deepseek-flash"].prices_checked == llm.PRICES_CHECKED
+    assert deepseek_go.prices_checked == llm.PRICES_CHECKED
+    assert deepseek_go.headers == {"User-Agent": "bank-reconciliation-agent/1.3"}
+    assert deepseek_go.extra_body == llm._DEEPSEEK_THINKING
+
+    for spec, api_model, prices, extra in (
+        (haiku, "claude-haiku-5-5", (0.10, 0.01, 0.50), {}),
+        (luna, "gpt-5.6-luna", (0.20, 0.02, 1.20), {}),
+    ):
+        assert spec.name.startswith("opencode-go:")
+        assert spec.api_model == api_model
+        assert spec.base_url == "https://opencode.ai/inference/go/openai/v1"
+        assert spec.key_env == "OPENCODE_API_KEY"
+        assert spec.api == "openai"
+        assert spec.headers == {"User-Agent": "bank-reconciliation-agent/1.5"}
+        assert spec.session_header == "x-opencode-session"
+        assert spec.extra_body == extra
+        assert (spec.usd_in, spec.usd_cached, spec.usd_out) == prices
+        assert spec.prices_checked == llm.OPENCODE_PRICES_CHECKED
+
+
+def test_cost_usd_clamps_cached_tokens_above_input_tokens():
+    spec = llm.MODELS["opencode-go:claude-haiku-5-5"]
+    usage = llm.Usage(input_tokens=100, cached_tokens=150, output_tokens=10)
+    expected = (0 * spec.usd_in + 150 * spec.usd_cached + 10 * spec.usd_out) / 1e6
+    assert llm.cost_usd(spec, usage) == pytest.approx(expected)
+
+    normal = llm.Usage(input_tokens=100, cached_tokens=20, output_tokens=10)
+    expected_normal = (80 * spec.usd_in + 20 * spec.usd_cached + 10 * spec.usd_out) / 1e6
+    assert llm.cost_usd(spec, normal) == pytest.approx(expected_normal)
