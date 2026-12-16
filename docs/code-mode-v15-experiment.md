@@ -64,3 +64,8 @@ Implemented in `src/recon/hypotheses.py` (`v15_section`):
 | Date | Event |
 |---|---|
 | 2026-12-17 | Pre-registration frozen at `c68e044` before any Business B run. Built `recon-sandbox:1` on Colima (`673 passed, 9 skipped` on initial implementation; updated `schema.sql` for `replay-record` and passed `test_resume.py` / `test_db.py` / `test_repo_hygiene.py`). During Business A (`repeats = 1`) dev check: (1) raised `HYBRID_MAX_CELLS` from `8` to `15` after Luna (`11` cells in `sandbox_guarded`) and DeepSeek (`12` cells in `sandbox_guarded`) hit cell limit `8` before submitting `propose_match` in Pass 1 (with `max_cells = 15`, Pass 1 completed cleanly at `100.0%` accuracy on both); (2) `claude-haiku-5-5 sandbox_guarded` hit an upstream Anthropic `finish_reason = "content_filter"` classifier block on turn 8 on Business A, which is kept transparent (`valid = true`) rather than silently rerolled and will be measured over 3 repeats on Business B. |
+| 2026-12-17 | All frozen Business B confirmation cells (3 models x 3 arms x 3 repeats) and all 6 Business B probes (`sandbox_guarded` and `sandbox_hybrid` across 3 models) completed cleanly (`valid = true`). Regenerated [README.md](../README.md) via `uv run recon report` with zero inconclusive verdicts. |
+
+## Results
+
+The generated Business A and B summary tables, Business B probe table, and pre-registered hypothesis verdicts (CH1 through CH4) are written in the Code mode reliability (v1.5) section of [README.md](../README.md) from the `results/*-exp_v1.5.json` artifacts.
