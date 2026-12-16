@@ -2,7 +2,7 @@
 # local development and the CI service, never for anything reachable from a network.
 services:
   db:
-    image: pgvector/pgvector:0.8.7-pg17
+    image: mirror.gcr.io/pgvector/pgvector:0.8.7-pg17
     environment:
       POSTGRES_USER: recon
       POSTGRES_PASSWORD: recon
