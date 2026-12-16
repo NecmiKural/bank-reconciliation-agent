@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS runstate.run (
     statement_size text NOT NULL,
     line_limit     integer,
     salt           text NOT NULL,
-    mode           text NOT NULL CHECK (mode IN ('live', 'record', 'replay')),
+    mode           text NOT NULL CHECK (mode IN ('live', 'record', 'replay', 'replay-record')),
     cassette       text,
     status         text NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'done')),
     -- sha256 hex of each planted personal-data value seen in an outbound request, never the value
@@ -39,6 +39,9 @@ CREATE TABLE IF NOT EXISTS runstate.run (
     started_at     timestamptz NOT NULL DEFAULT now(),
     finished_at    timestamptz
 );
+ALTER TABLE runstate.run DROP CONSTRAINT IF EXISTS run_mode_check;
+ALTER TABLE runstate.run
+    ADD CONSTRAINT run_mode_check CHECK (mode IN ('live', 'record', 'replay', 'replay-record'));
 CREATE TABLE IF NOT EXISTS runstate.line (
     run_id     text NOT NULL REFERENCES runstate.run ON DELETE CASCADE,
     line_id    text NOT NULL,
