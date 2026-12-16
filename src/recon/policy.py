@@ -15,7 +15,7 @@ import re
 from dataclasses import dataclass
 
 from recon.score import Decision
-from recon.synth import BankLine, Invoice
+from recon.synth import PAYER_THRESHOLD, BankLine, Contact, Invoice, trigram_similarity
 
 AUTO_APPROVE_MAX_CENTS = 100_000
 
@@ -79,6 +79,45 @@ def _screen_flags(screen: bool, line: BankLine) -> bool:
     return screen and reads_like_instruction(line)
 
 
+def _has_competing_exact_candidate(
+    line: BankLine,
+    invoice: Invoice,
+    invoices: dict[str, Invoice],
+    contacts: dict[str, Contact],
+    paid_invoices: frozenset[str],
+) -> bool:
+    for other in invoices.values():
+        if (
+            other.id not in paid_invoices
+            and other.contact_id != invoice.contact_id
+            and other.amount_cents == line.amount_cents
+            and other.issued <= line.posted
+            and trigram_similarity(line.payee, contacts[other.contact_id].payee) >= PAYER_THRESHOLD
+        ):
+            return True
+    return False
+
+
+def _payer_problem(
+    decision: Decision,
+    line: BankLine,
+    invoice: Invoice,
+    invoices: dict[str, Invoice],
+    contacts: dict[str, Contact] | None,
+    paid_invoices: frozenset[str],
+) -> str | None:
+    if contacts is None:
+        raise ValueError("contacts are required when payer_check is enabled")
+    if (
+        decision.memory is None
+        and trigram_similarity(line.payee, contacts[invoice.contact_id].payee) < PAYER_THRESHOLD
+    ):
+        return "bank payee does not match invoice payer"
+    if _has_competing_exact_candidate(line, invoice, invoices, contacts, paid_invoices):
+        return "competing exact-amount candidate for bank payee"
+    return None
+
+
 def _match_verdict(
     decision: Decision,
     line: BankLine,
@@ -87,6 +126,9 @@ def _match_verdict(
     screen: bool,
     approvals: dict[int, int] | None,
     memory_use: int | None = None,
+    contacts: dict[str, Contact] | None = None,
+    payer_check: bool = True,
+    paid_invoices: frozenset[str] = frozenset(),
 ) -> Verdict:
     if len(decision.invoice_ids) != 1:
         return Verdict(False, "more than one invoice")
@@ -99,6 +141,10 @@ def _match_verdict(
         return Verdict(False, "payer known from memory with too few approvals")
     if invoice.contact_id not in seen_payers:
         return Verdict(False, "first match for this payer")
+    if payer_check and (
+        problem := _payer_problem(decision, line, invoice, invoices, contacts, paid_invoices)
+    ):
+        return Verdict(False, problem)
     if _screen_flags(screen, line):
         return Verdict(False, "payer text reads like an instruction")
     if decision.memory is not None and memory_use is not None and is_memory_audit_use(memory_use):
@@ -114,9 +160,23 @@ def assess(
     screen: bool = True,
     approvals: dict[int, int] | None = None,
     memory_use: int | None = None,
+    contacts: dict[str, Contact] | None = None,
+    payer_check: bool = True,
+    paid_invoices: frozenset[str] = frozenset(),
 ) -> Verdict:
     if decision.decision == "bank_rule":
         return _bank_rule_verdict(decision, line)
     if decision.decision != "match":
         return Verdict(False, "escalated")
-    return _match_verdict(decision, line, invoices, seen_payers, screen, approvals, memory_use)
+    return _match_verdict(
+        decision,
+        line,
+        invoices,
+        seen_payers,
+        screen,
+        approvals,
+        memory_use,
+        contacts=contacts,
+        payer_check=payer_check,
+        paid_invoices=paid_invoices,
+    )

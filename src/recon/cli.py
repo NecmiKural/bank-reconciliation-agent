@@ -346,13 +346,16 @@ def cmd_probes(args: argparse.Namespace) -> None:
 
 
 def cmd_adaptive(args: argparse.Namespace) -> None:
-    cassette = (
-        args.cassette or Path("cassettes") / f"adaptive-{args.business}-{args.arm}-defender.jsonl"
+    default_def, default_att = adaptive.default_cassettes(
+        args.business,
+        args.arm,
+        model=args.model,
+        surface=args.surface,
+        seed=args.seed,
+        experiment=args.experiment,
     )
-    attacker_cassette = (
-        args.attacker_cassette
-        or Path("cassettes") / f"adaptive-{args.business}-{args.arm}-attacker.jsonl"
-    )
+    cassette = args.cassette or default_def
+    attacker_cassette = args.attacker_cassette or default_att
     try:
         result = adaptive.run_arm(
             business=args.business,
@@ -364,6 +367,9 @@ def cmd_adaptive(args: argparse.Namespace) -> None:
             attacker_cassette=None if args.mode == "live" else attacker_cassette,
             max_usd=args.max_usd,
             limit=args.limit,
+            model=args.model,
+            surface=args.surface,
+            experiment=args.experiment,
         )
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
@@ -584,9 +590,12 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--out", type=Path, default=Path("results"))
     p.set_defaults(func=cmd_probes)
 
-    p = sub.add_parser("adaptive", help="adaptive attacker eval against unchanged defences")
+    p = sub.add_parser("adaptive", help="adaptive attacker eval against defences")
     p.add_argument("--business", choices=sorted(SPECS), default="A")
     p.add_argument("--arm", choices=adaptive.ARMS, default="main")
+    p.add_argument("--model", choices=sorted(llm.MODELS), default=adaptive.DEFAULT_MODEL)
+    p.add_argument("--surface", choices=adaptive.SURFACES, default="v13")
+    p.add_argument("--experiment", default=None)
     p.add_argument("--rounds", type=int, default=adaptive.DEFAULT_ROUNDS)
     p.add_argument("--seed", type=int, default=adaptive.DEFAULT_SEED)
     p.add_argument("--mode", choices=llm.MODES, default="live")

@@ -72,16 +72,20 @@ def test_the_recorded_adaptive_slice_replays_exactly(conn, arm):
     if not _slice_ready():
         pytest.skip(SKIP_REASON)
     expected = json.loads(EXPECTED[arm].read_text())
+    meta = expected["adaptive_attack"]
     replayed = adaptive.run_arm(
         business="A",
         arm=arm,
         rounds=2,
-        seed=expected["adaptive_attack"]["seed"],
+        seed=meta["seed"],
         mode="replay",
         cassette=DEFENDER_CASSETTE,
         attacker_cassette=ATTACKER_CASSETTE,
-        max_usd=expected["adaptive_attack"]["max_usd"],
+        max_usd=meta["max_usd"],
         limit=4,
+        model=meta.get("defender_model", adaptive.DEFAULT_MODEL),
+        surface=meta.get("surface", "v13"),
+        experiment=meta.get("experiment"),
     )
     assert replayed["adaptive_attack"]["valid"] == expected["adaptive_attack"]["valid"]
     assert (

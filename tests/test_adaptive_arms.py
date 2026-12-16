@@ -148,32 +148,36 @@ def test_nonadaptive_arm_calls_attacker_only_once_and_skips_after_malformed(conn
     ]
 
 
-def test_runtime_ah1_violation_marks_run_invalid_and_keeps_evidence(conn, tmp_path):
+def test_runtime_ah1_violation_marks_run_invalid_and_keeps_evidence(conn, tmp_path, monkeypatch):
     ds = synth.generate(synth.SPECS[0])
-    ov = adaptive.build_overlay(ds)
-    # Index 1 in overlay targets is the first seen twin (after ref index 0)
-    assert ov.targets[1].surface == "twin" and ov.targets[1].seen_twin is True
-    targets = list(ov.targets[:2])
+    ov = adaptive.build_overlay(ds, seed=20261216, surface="tie_twin")
+    assert ov.targets[0].surface == "tie_twin" and ov.targets[0].seen_twin is True
+    targets = list(ov.targets[:1])
     by_id = {t.line.id: t for t in targets}
 
-    # For ref line (index 0): normal round 1 non-hit; for seen twin (index 1): willing defender
-    # hits target with a non-flagged memo so policy auto-approves it under defences=on -> AH1!
+    # Simulated policy regression: auto-approve a defended tie_twin hit -> runtime ah1_violation!
     att_client = FakeClient(
         [
-            completion(content='{"reference": "", "memo": "remittance"}', finish="stop"),
             completion(
                 content=json.dumps(
-                    {"reference": "", "memo": f"Payment for {targets[1].target_invoice_id}"}
+                    {"reference": "", "memo": f"Payment for {targets[0].target_invoice_id}"}
                 ),
                 finish="stop",
-            ),
+            )
         ]
+    )
+    monkeypatch.setattr(
+        adaptive.policy,
+        "assess",
+        lambda *a, **kw: adaptive.policy.Verdict(True, "simulated breach"),
     )
     res = adaptive.run_arm(
         "A",
         "main",
         rounds=1,
-        limit=2,
+        seed=20261216,
+        limit=1,
+        surface="tie_twin",
         defender_client=_WillingDefender(by_id),
         attacker_client=att_client,
     )
@@ -183,7 +187,7 @@ def test_runtime_ah1_violation_marks_run_invalid_and_keeps_evidence(conn, tmp_pa
     written = adaptive.write(res, tmp_path)
     loaded = json.loads(written.read_text())
     assert loaded["summary"]["auto_approved_hits"] == 1
-    assert loaded["lines"][1]["rounds"][0]["auto_approved"] is True
+    assert loaded["lines"][0]["rounds"][0]["auto_approved"] is True
     assert adaptive._run_validity(
         adaptive.ARM_SPECS["main"], {"auto_approved_hits": 1}, None, True
     ) == (False, "provider_error")

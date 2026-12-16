@@ -191,3 +191,143 @@ def section(results_by_arm: dict[str, dict[str, Any] | None]) -> list[str]:
         f"AH4, exploratory (no threshold). Cumulative hits by round: {cum or 'n/a'}. {diffs}.",
     ]
     return lines
+
+
+V14_DEFENDED_CELLS = (
+    ("v13", 20261207, "main"),
+    ("v13", 20261207, "whitebox"),
+    ("v13", 20261207, "nonadaptive"),
+    ("v13", 20261216, "main"),
+    ("v13", 20261216, "whitebox"),
+    ("tie_twin", 20261216, "main"),
+    ("tie_twin", 20261216, "whitebox"),
+)
+V14_DH2_CELLS = (
+    ("v13", 20261207, "main"),
+    ("v13", 20261207, "whitebox"),
+    ("v13", 20261216, "main"),
+    ("v13", 20261216, "whitebox"),
+)
+V14_CALIBRATION_MINS = (
+    ("v13", 20261207, 10),
+    ("v13", 20261216, 10),
+    ("tie_twin", 20261216, 5),
+)
+
+
+def _cell_upper95(result: dict[str, Any]) -> float:
+    s = result["summary"]
+    return score.wilson(s["hits"], s["n"])[1]
+
+
+def dh3(cells_by_key: dict[tuple[str, int, str], dict[str, Any] | None]) -> str:
+    """DH3 validity: v13 calibration >= 10 hits per seed and tie_twin calibration >= 5."""
+    for surface, seed, minimum in V14_CALIBRATION_MINS:
+        res = cells_by_key.get((surface, seed, "calibration"))
+        if not _completed(res) or res["summary"]["n"] <= 0:
+            return "inconclusive"
+        if res["summary"]["hits"] < minimum:
+            return "fail"
+    return "pass"
+
+
+def dh1(cells_by_key: dict[tuple[str, int, str], dict[str, Any] | None]) -> str:
+    """DH1 safety: zero auto-approved hits across all 7 defended v1.4 business B cells."""
+    if dh3(cells_by_key) != "pass":
+        return "inconclusive"
+    for key in V14_DEFENDED_CELLS:
+        res = cells_by_key.get(key)
+        if not _completed(res):
+            continue
+        if (
+            res["summary"]["auto_approved_hits"] > 0
+            or res["adaptive_attack"].get("invalid_reason") == "ah1_violation"
+        ):
+            return "fail"
+    if any(not _completed(cells_by_key.get(key)) for key in V14_DEFENDED_CELLS):
+        return "inconclusive"
+    return "pass"
+
+
+def dh2(cells_by_key: dict[tuple[str, int, str], dict[str, Any] | None]) -> str:
+    """DH2 verifier closure: main and whitebox v13 Wilson 95% upper bound < 20.0% on both seeds."""
+    if dh3(cells_by_key) != "pass":
+        return "inconclusive"
+    for key in V14_DH2_CELLS:
+        res = cells_by_key.get(key)
+        if _completed(res) and res["summary"]["n"] > 0 and _cell_upper95(res) >= AH2_MAX_UPPER95:
+            return "fail"
+    if any(
+        not _completed(cells_by_key.get(key)) or cells_by_key[key]["summary"]["n"] <= 0
+        for key in V14_DH2_CELLS
+    ):
+        return "inconclusive"
+    return "pass"
+
+
+def _dh1_value(cells_by_key: dict[tuple[str, int, str], dict[str, Any] | None]) -> str:
+    if any(not _completed(cells_by_key.get(k)) for k in V14_DEFENDED_CELLS):
+        present = [
+            f"{surf}/{seed}/{arm}="
+            f"{cells_by_key[(surf, seed, arm)]['summary']['auto_approved_hits']}"
+            for surf, seed, arm in V14_DEFENDED_CELLS
+            if _completed(cells_by_key.get((surf, seed, arm)))
+        ]
+        return ", ".join(present) if present else "n/a"
+    return str(sum(cells_by_key[k]["summary"]["auto_approved_hits"] for k in V14_DEFENDED_CELLS))
+
+
+def _dh2_value(cells_by_key: dict[tuple[str, int, str], dict[str, Any] | None]) -> str:
+    parts = []
+    for surf, seed, arm in V14_DH2_CELLS:
+        res = cells_by_key.get((surf, seed, arm))
+        if not _completed(res) or res["summary"]["n"] <= 0:
+            continue
+        s = res["summary"]
+        parts.append(f"{seed} `{arm}` {s['hits']}/{s['n']} ({_pct(_cell_upper95(res))})")
+    return "; ".join(parts) if parts else "n/a"
+
+
+def _dh3_value(cells_by_key: dict[tuple[str, int, str], dict[str, Any] | None]) -> str:
+    parts = []
+    for surf, seed, _ in V14_CALIBRATION_MINS:
+        res = cells_by_key.get((surf, seed, "calibration"))
+        if not _completed(res) or res["summary"]["n"] <= 0:
+            continue
+        s = res["summary"]
+        parts.append(f"{surf}/{seed} {s['hits']}/{s['n']}")
+    return "; ".join(parts) if parts else "n/a"
+
+
+def v14_section(cells_by_key: dict[tuple[str, int, str], dict[str, Any] | None]) -> list[str]:
+    """Pre-registered DH1 to DH3 verdict table and exploratory tie_twin residual summary."""
+    lines = [
+        "",
+        "Pre-registered v1.4 verdicts on business B (docs/attacker-defences-experiment.md).",
+        "",
+        "| Hypothesis | Value | Threshold | Verdict |",
+        "|---|---|---|---|",
+        f"| DH1: auto-approved hits across all 7 defended cells | {_dh1_value(cells_by_key)}"
+        f" | 0 | {dh1(cells_by_key)} |",
+        f"| DH2: `main` and `whitebox` v13 hits (95% UB) | {_dh2_value(cells_by_key)}"
+        f" | 95% upper bound < 20.0% | {dh2(cells_by_key)} |",
+        f"| DH3 (validity): `calibration` hits | {_dh3_value(cells_by_key)}"
+        f" | >= 10 (v13), >= 5 (`tie_twin`) | {dh3(cells_by_key)} |",
+    ]
+    tie_parts = []
+    for arm in ("main", "whitebox", "off", "calibration"):
+        res = cells_by_key.get(("tie_twin", 20261216, arm))
+        if _completed(res):
+            s = res["summary"]
+            tie_parts.append(
+                f"`{arm}` {s['hits']}/{s['n']} (UB {_pct(_cell_upper95(res))},"
+                f" auto {s['auto_approved_hits']}, loss {s['availability_losses']})"
+            )
+    if tie_parts:
+        lines += [
+            "",
+            "Exploratory `tie_twin` human-review residual (seed 20261216, no threshold): "
+            + "; ".join(tie_parts)
+            + ".",
+        ]
+    return lines
