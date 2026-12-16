@@ -80,6 +80,9 @@ class Limits:
     max_usd: float = 0.05
 
 
+LIMITS = Limits()
+
+
 @dataclass
 class LineResult:
     decision: Decision

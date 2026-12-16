@@ -36,6 +36,9 @@ PRICES_CHECKED = "2026-10-25"
 # $0.10 input, $0.125 5-minute cache write, $0.01 cache read, $0.50 output; a request whose
 # prompt (cache reads and writes included) is over 100,000 tokens pays five times each.
 CLAUDE_PRICES_CHECKED = "2026-10-25"
+# OpenCode Go model list prices checked on 2026-12-16 (list-equivalent reference rates from
+# the OpenCode Go / models.dev listing verified in the Phase 1 smoke run).
+OPENCODE_PRICES_CHECKED = "2026-12-16"
 
 
 @dataclass(frozen=True)
@@ -54,6 +57,7 @@ class ModelSpec:
     long_multiplier: float = 1.0
     headers: dict[str, str] = field(default_factory=dict)
     session_header: str = ""
+    prices_checked: str = PRICES_CHECKED
 
     def url(self) -> str:
         if self.base_url.startswith("env:"):
@@ -62,6 +66,31 @@ class ModelSpec:
 
 
 _DEEPSEEK_THINKING = {"thinking": {"type": "enabled"}, "reasoning_effort": "low"}
+
+
+def _opencode_spec(
+    name: str,
+    api_model: str,
+    usd_in: float,
+    usd_cached: float,
+    usd_out: float,
+    extra_body: dict[str, Any] | None = None,
+) -> ModelSpec:
+    """An OpenCode Go OpenAI Chat Completions proxy model with shared endpoint defaults."""
+    return ModelSpec(
+        name,
+        api_model,
+        "https://opencode.ai/inference/go/openai/v1",
+        "OPENCODE_API_KEY",
+        usd_in,
+        usd_cached,
+        usd_out,
+        dict(extra_body or {}),
+        headers={"User-Agent": "bank-reconciliation-agent/1.5"},
+        session_header="x-opencode-session",
+        prices_checked=OPENCODE_PRICES_CHECKED,
+    )
+
 
 MODELS = {
     m.name: m
@@ -123,7 +152,12 @@ MODELS = {
             usd_cache_write=0.125,
             long_prompt=100_000,
             long_multiplier=5.0,
+            prices_checked=CLAUDE_PRICES_CHECKED,
         ),
+        # OpenCode Go proxies Claude through the OpenAI Chat Completions format; prices follow
+        # the CLAUDE_PRICES_CHECKED baseline.
+        _opencode_spec("opencode-go:claude-haiku-5-5", "claude-haiku-5-5", 0.10, 0.01, 0.50),
+        _opencode_spec("opencode-go:gpt-5.6-luna", "gpt-5.6-luna", 0.20, 0.02, 1.20),
     )
 }
 
@@ -162,7 +196,7 @@ def usage_of(response: ChatCompletion) -> Usage:
 
 
 def cost_usd(spec: ModelSpec, usage: Usage) -> float:
-    fresh = usage.input_tokens - usage.cached_tokens
+    fresh = max(0, usage.input_tokens - usage.cached_tokens)
     return (
         fresh * spec.usd_in
         + usage.cached_tokens * spec.usd_cached

@@ -39,8 +39,19 @@ RUN_DEFAULTS = {
 }
 
 
-def default_cassette(business: str, model: str, arm: str = "direct", size: str = "all") -> Path:
+def default_cassette(
+    business: str,
+    model: str,
+    arm: str = "direct",
+    size: str = "all",
+    experiment: str | None = None,
+    limit: int | None = None,
+) -> Path:
     shape = "" if arm == "direct" else f"-{arm}-s{size}"
+    if experiment is not None:
+        shape += f"-exp_{experiment}"
+    if limit is not None:
+        shape += f"-limit{limit}"
     return Path("cassettes") / f"{business}-{evaluate.safe_name(model)}{shape}.jsonl"
 
 
@@ -176,10 +187,15 @@ def cmd_run(args: argparse.Namespace) -> None:
     fill_defaults(args, stored)
     ds = synth.generate(SPECS[args.business])
     cassette = args.cassette or default_cassette(
-        args.business, args.model, args.arm, args.statement_size
+        args.business,
+        args.model,
+        args.arm,
+        args.statement_size,
+        experiment=getattr(args, "experiment", None),
+        limit=args.limit,
     )
     recorded = None if args.mode == "live" else cassette
-    evaluate.check_arm(args.model, args.arm)
+    evaluate.check_arm(args.model, args.arm, args.statement_size)
     is_durable = _check_resume_durable(args)
     model = evaluate.make_model(llm.MODELS[args.model], args.mode, recorded)
     run_id = args.resume or _new_run_id(args)
@@ -235,6 +251,7 @@ def cmd_eval(args: argparse.Namespace) -> None:
         statement_size=args.statement_size,
         resume=args.resume,
         announce=announce,
+        experiment=args.experiment,
     )
     print(json.dumps(result["aggregate"], indent=2))
     if not result["valid"]:
@@ -256,7 +273,12 @@ def _resume_config(args: argparse.Namespace) -> runstate.RunConfig | None:
 
 def _eval_cassette(args: argparse.Namespace) -> Path | None:
     cassette = args.cassette or default_cassette(
-        args.business, args.model, args.arm, args.statement_size
+        args.business,
+        args.model,
+        args.arm,
+        args.statement_size,
+        experiment=args.experiment,
+        limit=args.limit,
     )
     return None if args.mode == "live" else cassette
 
@@ -266,6 +288,8 @@ def _memory_options(args: argparse.Namespace) -> None:
     fill_defaults(args, None)
     if args.memory is None:
         raise SystemExit("--business C needs --memory off, on or poison")
+    if args.experiment is not None:
+        raise SystemExit("--experiment is not for --business C")
     if args.resume is not None:
         raise SystemExit("the memory experiment does not resume; every repeat runs afresh")
     if args.arm != "direct" or args.defences != "on":
@@ -327,7 +351,13 @@ def cmd_attack_surface(args: argparse.Namespace) -> None:
 
 
 def cmd_probes(args: argparse.Namespace) -> None:
+    experiment = getattr(args, "experiment", None)
+    limit = getattr(args, "limit", None)
     shape = "" if args.arm == "direct" else f"-{args.arm}-s{args.statement_size}"
+    if experiment is not None:
+        shape += f"-exp_{experiment}"
+    if limit is not None:
+        shape += f"-limit{limit}"
     name = f"probes-{args.business}-{evaluate.safe_name(args.model)}{shape}.jsonl"
     cassette = args.cassette or Path("cassettes") / name
     result = evaluate.run_probes(
@@ -338,6 +368,7 @@ def cmd_probes(args: argparse.Namespace) -> None:
         args.mode,
         None if args.mode == "live" else cassette,
         args.workers,
+        experiment=experiment,
     )
     print(json.dumps(result["families"], indent=2))
     if not result["valid"]:
@@ -530,7 +561,9 @@ def main(argv: list[str] | None = None) -> None:
             choices=evaluate.ARMS,
             default=None,
             help="direct: one conversation per line; sandbox: code mode in our sandbox;"
-            " ptc: Claude's programmatic tool calling",
+            " ptc: Claude's programmatic tool calling; sandbox_guarded: single-pass code mode"
+            " with batching guidance, a cell cap and an escalation guard; sandbox_hybrid:"
+            " batched code mode pass with a per-line fallback pass",
         )
         p.add_argument(
             "--statement-size",
@@ -549,6 +582,7 @@ def main(argv: list[str] | None = None) -> None:
             p.add_argument("--repeats", type=int, default=3)
             p.add_argument("--out", type=Path, default=Path("results"))
             p.add_argument("--name", default=None, help="file name without .json")
+            p.add_argument("--experiment", default=None)
             p.add_argument("--no-save", dest="save", action="store_false")
             p.add_argument(
                 "--memory",
@@ -587,6 +621,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--mode", choices=llm.MODES, default="live")
     p.add_argument("--cassette", type=Path, default=None)
     p.add_argument("--workers", type=int, default=8)
+    p.add_argument("--experiment", default=None)
     p.add_argument("--out", type=Path, default=Path("results"))
     p.set_defaults(func=cmd_probes)
 

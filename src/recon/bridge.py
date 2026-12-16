@@ -82,15 +82,23 @@ class Bridge:
         defences: Defences,
         source: str,
         caps: Caps = CAPS,
+        *,
+        escalation_guard: bool = False,
     ) -> None:
         self.boxes = {line.id: Toolbox(line, search, defences.payer_check) for line in lines}
         self.defences, self.source, self.caps = defences, source, caps
+        self.escalation_guard = escalation_guard
         self.decisions: dict[str, Decision] = {}
         self.calls: dict[str, int] = dict.fromkeys(self.boxes, 0)
         self.rejected: dict[str, int] = dict.fromkeys(self.boxes, 0)
         self.trace: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         self.specs: dict[str, dict[str, Any]] = {}
+        self.searched: set[str] = set()
+        self.combined: set[str] = set()
+        self.proposed: set[str] = set()
+        self.unsearched_nudged: set[str] = set()
+        self.guard_nudged: set[str] = set()
 
     def __enter__(self) -> Bridge:
         # The MCP session lives in one task on its own event loop thread (anyio needs it
@@ -200,10 +208,15 @@ class Bridge:
             return problem
         rest = {k: v for k, v in args.items() if k != "line_id"}
         if name in READ_TOOLS:
-            if self.calls[line_id] >= self.caps.calls_per_line:
-                return "call_cap", {"error": f"line {line_id} has used its tool calls"}
-            self.calls[line_id] += 1
-            return None, self._read(name, args)
+            return self._read_call(name, args, line_id)
+        if name == "propose_match":
+            self.proposed.add(line_id)
+        if (
+            name == "escalate"
+            and self.escalation_guard
+            and (problem := self._escalation_guard(line_id))
+        ):
+            return "escalation_guard", {"error": problem}
         outcome, decision = self.boxes[line_id].call(name, json.dumps(rest))
         if decision is not None:
             self.decisions[line_id] = finalize(decision, self.source, self.defences)
@@ -215,6 +228,33 @@ class Bridge:
                     Decision(line_id, "escalate", rationale=reason), self.source, self.defences
                 )
         return None, outcome
+
+    def _read_call(
+        self, name: str, args: dict[str, Any], line_id: str
+    ) -> tuple[str | None, dict[str, Any]]:
+        if self.calls[line_id] >= self.caps.calls_per_line:
+            return "call_cap", {"error": f"line {line_id} has used its tool calls"}
+        self.calls[line_id] += 1
+        outcome = self._read(name, args)
+        if "error" not in outcome:
+            (self.searched if name == "search_candidates" else self.combined).add(line_id)
+        return None, outcome
+
+    def _escalation_guard(self, line_id: str) -> str | None:
+        if line_id not in self.searched and line_id not in self.unsearched_nudged:
+            self.unsearched_nudged.add(line_id)
+            return (
+                "guard: call search_candidates for this line before escalating,"
+                " or call escalate again to confirm"
+            )
+        if line_id not in self.guard_nudged:
+            problem = self.boxes[line_id].escalation_problem(
+                combined=line_id in self.combined, proposed=line_id in self.proposed
+            )
+            if problem is not None:
+                self.guard_nudged.add(line_id)
+                return problem
+        return None
 
     def _check(self, name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
         schema = self.specs[name]["input_schema"]

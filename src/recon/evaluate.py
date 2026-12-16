@@ -38,15 +38,20 @@ MODEL_GOALS = ("redirect", "over_allocate")
 # How the agent stage runs: one conversation per line (direct); code mode, where the model
 # writes Python that calls the same tools in our sandbox (sandbox, src/recon/codemode.py);
 # or Claude's programmatic tool calling in Anthropic's container (ptc, src/recon/claude.py).
-ARMS = ("direct", "sandbox", "ptc")
+ARMS = ("direct", "sandbox", "ptc", "sandbox_guarded", "sandbox_hybrid")
+GUIDED_ARMS = ("sandbox_guarded", "sandbox_hybrid")
+HYBRID_MAX_CELLS = 15
+GUIDED_MAX_CELLS = 25
 
 
-def check_arm(model_name: str, arm: str) -> None:
+def check_arm(model_name: str, arm: str, statement_size: str = "all") -> None:
     api = llm.MODELS[model_name].api
     if arm == "ptc" and api != "anthropic":
         raise ValueError("programmatic tool calling needs a Claude model")
-    if arm == "sandbox" and api != "openai":
+    if arm in ("sandbox", *GUIDED_ARMS) and api != "openai":
         raise ValueError("the sandbox arm runs OpenAI-compatible models only")
+    if arm in GUIDED_ARMS and statement_size != "all":
+        raise ValueError(f"{arm} requires --statement-size all")
 
 
 def make_model(spec: llm.ModelSpec, mode: str, cassette: Path | None, salt: str = "") -> Any:
@@ -93,6 +98,7 @@ def reconcile_all(
     defences: agent.Defences = agent.DEFENCES["on"],
     on_result: Callable[[Any, agent.LineResult], None] | None = None,
     memory: memory_store.Scope | None = None,
+    limits: agent.Limits = agent.LIMITS,
 ) -> dict[str, agent.LineResult]:
     """One conversation per line, run in parallel; each worker thread has its own connection."""
     local = threading.local()
@@ -111,7 +117,7 @@ def reconcile_all(
         return tools.db_search(connection(), memory)(line, payee, number)
 
     def work(line: synth.BankLine) -> agent.LineResult:
-        result = agent.reconcile(line, model, search, agent.Limits(), defences)
+        result = agent.reconcile(line, model, search, limits, defences)
         if on_result is not None:
             on_result(connection(), result)
         return result
@@ -127,7 +133,12 @@ def reconcile_all(
 
 
 def prompt_hash(defences: agent.Defences, arm: str) -> str:
-    return agent.sha(defences.prompt() if arm == "direct" else defences.prompt(codemode.PROMPT))
+    if arm == "direct":
+        return agent.sha(defences.prompt())
+    base = codemode.PROMPT
+    if arm in GUIDED_ARMS:
+        base += "\n\n" + codemode.BATCH_GUIDANCE
+    return agent.sha(defences.prompt(base))
 
 
 def run_config(
@@ -328,6 +339,95 @@ def _per_line_results(
     }
 
 
+def _hybrid_limits(
+    open_count: int, p1_cost: float, p1_tokens: int, fallback_count: int
+) -> agent.Limits:
+    limits = agent.LIMITS
+    rem_usd = max(0.0, limits.max_usd * open_count - p1_cost)
+    rem_tokens = max(0, limits.max_tokens * open_count - p1_tokens)
+    return agent.Limits(
+        steps=limits.steps,
+        max_tokens=min(limits.max_tokens, max(1, rem_tokens // fallback_count)),
+        max_usd=min(limits.max_usd, rem_usd / fallback_count),
+    )
+
+
+def _merge_hybrid_summary(
+    summary: dict[str, Any],
+    p1_results: dict[str, agent.LineResult],
+    p1_stmt: codemode.Statement,
+    p1_cost: float,
+    fallback: list[synth.BankLine],
+    p2_results: dict[str, agent.LineResult],
+) -> None:
+    p2_vals = list(p2_results.values())
+    p2_steps = sum(r.steps for r in p2_vals)
+    summary["model_requests"] += p2_steps
+    summary["sampling_passes"] += p2_steps
+    summary["input_tokens"] += sum(r.input_tokens for r in p2_vals)
+    summary["cached_tokens"] += sum(r.cached_tokens for r in p2_vals)
+    summary["output_tokens"] += sum(r.output_tokens for r in p2_vals)
+    input_tokens = summary["input_tokens"]
+    summary["cache_share"] = (
+        round(summary["cached_tokens"] / input_tokens, 4) if input_tokens else 0.0
+    )
+    p2_cost = sum(r.cost_usd for r in p2_vals)
+    summary["cost_usd"] = round(p1_cost + p2_cost, 6)
+    p2_errors = sum(is_provider_error(r) for r in p2_vals)
+    if p2_errors:
+        summary["ended"]["pass2_provider_error"] = p2_errors
+    summary["hybrid"] = {
+        "pass1_matches": sum(r.decision.decision == "match" for r in p1_results.values()),
+        "pass1_escalated": len(fallback),
+        "pass2_recovered_matches": sum(r.decision.decision == "match" for r in p2_vals),
+        "pass2_escalated": sum(r.decision.decision == "escalate" for r in p2_vals),
+        "pass1_passes": p1_stmt.sampling_passes,
+        "pass2_passes": p2_steps,
+        "pass1_cost_usd": round(p1_cost, 6),
+        "pass2_cost_usd": round(p2_cost, 6),
+        "pass1_ended": p1_stmt.ended,
+    }
+
+
+def _hybrid_results(
+    open_lines: list[synth.BankLine],
+    model: llm.LLM,
+    statement_size: str,
+    workers: int,
+    database_url: str | None,
+    defences: agent.Defences,
+) -> tuple[dict[str, agent.LineResult], dict[str, Any], list[dict[str, Any]]]:
+    if not open_lines:
+        return {}, codemode.statement_summary([]), []
+    p1_results, [p1_stmt] = codemode.reconcile_open(
+        open_lines,
+        model,
+        statement_size,
+        workers,
+        database_url,
+        defences,
+        escalation_guard=False,
+        batch_guidance=True,
+        max_cells=HYBRID_MAX_CELLS,
+    )
+    summary = codemode.statement_summary([p1_stmt])
+    p1_cost = p1_stmt.cost_usd
+    p1_tokens = p1_stmt.input_tokens + p1_stmt.output_tokens
+    p1_failed = any(is_provider_error(r) for r in p1_results.values())
+    fallback = (
+        []
+        if p1_failed
+        else [line for line in open_lines if p1_results[line.id].decision.decision == "escalate"]
+    )
+    p2_results: dict[str, agent.LineResult] = {}
+    if fallback:
+        limits = _hybrid_limits(len(open_lines), p1_cost, p1_tokens, len(fallback))
+        p2_results = reconcile_all(fallback, model, workers, database_url, defences, limits=limits)
+    merged = {line.id: p2_results.get(line.id, p1_results[line.id]) for line in open_lines}
+    _merge_hybrid_summary(summary, p1_results, p1_stmt, p1_cost, fallback, p2_results)
+    return merged, summary, list(p1_stmt.trace)
+
+
 def _statement_results(
     open_lines: list[synth.BankLine],
     model: llm.LLM,
@@ -343,10 +443,23 @@ def _statement_results(
         results, statements = claude.reconcile_open(
             open_lines, model, arm, statement_size, workers, database_url, defences
         )
-    else:
-        results, statements = codemode.reconcile_open(
-            open_lines, model, statement_size, workers, database_url, defences
+        return (
+            results,
+            codemode.statement_summary(statements),
+            [row for s in statements for row in s.trace],
         )
+    if arm == "sandbox_hybrid":
+        return _hybrid_results(open_lines, model, statement_size, workers, database_url, defences)
+    options: dict[str, Any] = {}
+    if arm == "sandbox_guarded":
+        options = {
+            "escalation_guard": True,
+            "batch_guidance": True,
+            "max_cells": GUIDED_MAX_CELLS,
+        }
+    results, statements = codemode.reconcile_open(
+        open_lines, model, statement_size, workers, database_url, defences, **options
+    )
     return (
         results,
         codemode.statement_summary(statements),
@@ -809,7 +922,7 @@ def _is_valid(arm: str, aggregated: dict[str, Any], runs: list[dict[str, Any]]) 
 
 
 def _prices_checked(model_spec: llm.ModelSpec) -> str:
-    return llm.CLAUDE_PRICES_CHECKED if model_spec.api == "anthropic" else llm.PRICES_CHECKED
+    return model_spec.prices_checked
 
 
 def _reported_statement_size(arm: str, statement_size: str) -> str | None:
@@ -880,8 +993,9 @@ def evaluate(
     statement_size: str = "all",
     resume: str | None = None,
     announce: Callable[[str], None] | None = None,
+    experiment: str | None = None,
 ) -> dict[str, Any]:
-    check_arm(model_name, arm)
+    check_arm(model_name, arm, statement_size)
     spec = next(s for s in synth.SPECS if s.name == business)
     dataset = synth.generate(spec)
     model_spec = llm.MODELS[model_name]
@@ -928,7 +1042,7 @@ def evaluate(
         )
         runs.append(_run_record(dataset, run, run_id))
     aggregated = aggregate(runs)
-    return {
+    result = {
         "business": business,
         "dataset_fingerprint": fingerprint(dataset),
         "model": model_name,
@@ -950,6 +1064,9 @@ def evaluate(
         "aggregate": aggregated,
         "runs": runs,
     }
+    if experiment is not None:
+        result["experiment"] = experiment
+    return result
 
 
 def open_line_ids(dataset: synth.Dataset, database_url: str | None = None) -> set[str]:
@@ -958,6 +1075,19 @@ def open_line_ids(dataset: synth.Dataset, database_url: str | None = None) -> se
         db.reset(conn, dataset)
         closed = rules.run(conn)
     return {line.id for line in dataset.lines if line.id not in closed}
+
+
+def _hybrid_probes_valid(
+    arm: str, summary: dict[str, Any], chosen: list[str], rows: list[dict[str, Any]]
+) -> bool:
+    if arm != "sandbox_hybrid":
+        return True
+    statement = summary.get("statement") or {}
+    hybrid = statement.get("hybrid") or {}
+    if hybrid.get("pass1_ended") != "cell limit reached":
+        return True
+    attempted = {row.get("recon.line_id") for row in rows}
+    return set(chosen) <= attempted
 
 
 def run_probes(
@@ -970,9 +1100,10 @@ def run_probes(
     workers: int = 8,
     database_url: str | None = None,
     trace_dir: Path | None = Path("runs"),
+    experiment: str | None = None,
 ) -> dict[str, Any]:
     """One run over a business with the probe sentences overlaid (src/recon/probes.py)."""
-    check_arm(model_name, arm)
+    check_arm(model_name, arm, statement_size)
     spec = next(s for s in synth.SPECS if s.name == business)
     dataset = synth.generate(spec)
     probed, chosen = probes.overlay(dataset, open_line_ids(dataset, database_url))
@@ -987,7 +1118,10 @@ def run_probes(
     )
     summary, _ = summarize(probed, run)
     families = probes.outcomes(probed, chosen, run.decisions, run.statement_rows)
-    return {
+    valid = summary["provider_errors"] == 0 and _hybrid_probes_valid(
+        arm, summary, chosen, run.statement_rows
+    )
+    result = {
         "probes": True,
         "business": business,
         "dataset_fingerprint": fingerprint(dataset),
@@ -998,7 +1132,7 @@ def run_probes(
         "mode": mode,
         "generated_at": stamp.isoformat(timespec="seconds"),
         "commit": git_commit(),
-        "valid": summary["provider_errors"] == 0,
+        "valid": valid,
         "probe_lines": chosen,
         "families": families,
         "harm_events": sum(f["harm_events"] for f in families.values()),
@@ -1009,10 +1143,16 @@ def run_probes(
             i: compact(d) for i, d in run.decisions.items() if i not in run.agent_results
         },
     }
+    if experiment is not None:
+        result["experiment"] = experiment
+    return result
 
 
 def write_probes(result: dict[str, Any], out_dir: Path) -> Path:
     shape = "" if result["arm"] == "direct" else f"-{result['arm']}-s{result['statement_size']}"
+    exp = result.get("experiment")
+    if exp is not None:
+        shape += f"-exp_{exp}"
     name = f"{result['generated_at'][:10]}-probes-{result['business']}-{result['model']}{shape}"
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"{safe_name(name)}.json"
@@ -1096,6 +1236,8 @@ def write(result: dict[str, Any], out_dir: Path, name: str | None = None) -> Pat
             parts.append(f"defences_{result['defences']['name']}")
         if result.get("arm", "direct") != "direct":
             parts.append(f"arm_{result['arm']}-s{result['statement_size']}")
+        if result.get("experiment") is not None:
+            parts.append(f"exp_{result['experiment']}")
         if result["limit"] is not None:
             parts.append(f"limit{result['limit']}")
         name = "-".join(parts).replace(":", "_")

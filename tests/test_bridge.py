@@ -169,3 +169,132 @@ def test_every_call_is_traced_with_its_caller(statement):
     row = b.trace[-1]
     assert row["recon.caller"] == "direct" and row["recon.ok"] and row["recon.refusal"] is None
     assert row["gen_ai.tool.name"] == "search_candidates" and row["recon.line_id"] == LINE_A.id
+
+
+def guarded_bridge(lines=None):
+    search, calls = search_log()
+    return bridge.Bridge(
+        lines or [LINE_A, LINE_B],
+        search,
+        agent.DEFENCES["on"],
+        "test",
+        escalation_guard=True,
+    )
+
+
+def test_default_guard_is_off(statement):
+    b, _ = statement
+    assert b.escalation_guard is False
+    assert call(b, "escalate", line_id=LINE_A.id, reason="no match") == {"status": "escalated"}
+
+
+def test_guard_refuses_unsearched_escalate_once_then_confirms():
+    with guarded_bridge() as b:
+        first = call(b, "escalate", line_id=LINE_A.id, reason="no match")
+        assert "call search_candidates for this line" in first["error"]
+        assert b.trace[-1]["recon.refusal"] == "escalation_guard"
+        assert LINE_A.id not in b.decisions
+        assert b.calls[LINE_A.id] == 0 and b.rejected[LINE_A.id] == 0
+
+        second = call(b, "escalate", line_id=LINE_A.id, reason="confirmed")
+        assert second == {"status": "escalated"}
+        assert b.decisions[LINE_A.id].decision == "escalate"
+
+
+def test_guard_schema_check_runs_before_the_nudge():
+    with guarded_bridge() as b:
+        bad = call(b, "escalate", line_id=LINE_A.id, reason="x" * 501)
+        assert "too long" in bad["error"]
+        assert b.trace[-1]["recon.refusal"] == "size"
+        assert LINE_A.id not in b.unsearched_nudged
+
+        first = call(b, "escalate", line_id=LINE_A.id, reason="no match")
+        assert "call search_candidates for this line" in first["error"]
+
+
+def test_guard_does_not_count_an_error_search_as_searched():
+    with guarded_bridge() as b:
+        b._read = lambda name, args: {"error": "boom"}
+        result = call(b, "search_candidates", line_id=LINE_A.id, payee="ACME LTD")
+        assert "error" in result
+        assert LINE_A.id not in b.searched
+        first = call(b, "escalate", line_id=LINE_A.id, reason="no match")
+        assert "call search_candidates for this line" in first["error"]
+
+
+def test_empty_candidates_count_as_searched():
+    with bridge.Bridge(
+        [LINE_A],
+        lambda line, payee, number: [],
+        agent.DEFENCES["on"],
+        "test",
+        escalation_guard=True,
+    ) as b:
+        result = call(b, "search_candidates", line_id=LINE_A.id, payee="ACME LTD")
+        assert result["candidates"] == []
+        assert LINE_A.id in b.searched
+        assert call(b, "escalate", line_id=LINE_A.id, reason="no candidates") == {
+            "status": "escalated"
+        }
+
+
+def test_guard_tracks_combined_only_after_an_error_free_call():
+    with guarded_bridge() as b:
+        search_a(b)
+        error = call(b, "find_combinations", line_id=LINE_A.id, invoice_ids=["NOPE"])
+        assert "error" in error
+        assert LINE_A.id not in b.combined
+
+        ok = call(b, "find_combinations", line_id=LINE_A.id, invoice_ids=["INV-1001"])
+        assert "exact_combinations" in ok
+        assert LINE_A.id in b.combined
+
+
+def test_guard_soft_candidate_nudge_is_skipped_after_a_proposal_attempt():
+    with guarded_bridge() as b:
+        search_a(b)
+        refused = propose(b, LINE_A, ["NOPE"])
+        assert "error" in refused
+        assert LINE_A.id in b.proposed
+        assert b.rejected[LINE_A.id] == 1
+
+        accepted = call(b, "escalate", line_id=LINE_A.id, reason="review please")
+        assert accepted == {"status": "escalated"}
+        assert b.guard_nudged == set()
+
+
+def test_guard_refuses_a_soft_candidate_nudge_once_then_accepts():
+    with guarded_bridge() as b:
+        search_a(b)
+        first = call(b, "escalate", line_id=LINE_A.id, reason="not sure")
+        assert "unambiguous open exact or fee_window candidate" in first["error"]
+        assert b.trace[-1]["recon.refusal"] == "escalation_guard"
+        assert b.calls[LINE_A.id] == 1 and b.rejected[LINE_A.id] == 0
+
+        second = call(b, "escalate", line_id=LINE_A.id, reason="review please")
+        assert second == {"status": "escalated"}
+        assert LINE_A.id in b.guard_nudged
+
+
+def test_guard_combination_nudge_is_skipped_after_find_combinations():
+    combo = [
+        Row("I1", "C1", "ACME LTD", 30_000, date(2026, 1, 5), 1.0),
+        Row("I2", "C1", "ACME LTD", 20_000, date(2026, 1, 6), 1.0),
+    ]
+    line = BankLine("L1", date(2026, 2, 2), 50_000, "ACME LTD", "", "")
+    with bridge.Bridge(
+        [line], lambda *a: combo, agent.DEFENCES["on"], "test", escalation_guard=True
+    ) as b:
+        call(b, "search_candidates", line_id=line.id, payee="ACME LTD")
+        first = call(b, "escalate", line_id=line.id, reason="no")
+        assert "sum to this payment" in first["error"]
+        second = call(b, "escalate", line_id=line.id, reason="confirmed")
+        assert second == {"status": "escalated"}
+
+    with bridge.Bridge(
+        [line], lambda *a: combo, agent.DEFENCES["on"], "test", escalation_guard=True
+    ) as b:
+        call(b, "search_candidates", line_id=line.id, payee="ACME LTD")
+        combos = call(b, "find_combinations", line_id=line.id, invoice_ids=["I1", "I2"])
+        assert combos["exact_combinations"] == [["I1", "I2"]]
+        assert call(b, "escalate", line_id=line.id, reason="no") == {"status": "escalated"}

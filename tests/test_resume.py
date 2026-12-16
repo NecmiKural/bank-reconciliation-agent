@@ -841,3 +841,11 @@ def test_validity_needs_no_provider_error_and_real_programmatic_calls():
     assert not evaluate._is_valid("direct", failed, [])
     assert evaluate._is_valid("ptc", clean, called)
     assert not evaluate._is_valid("ptc", clean, idle)
+
+
+def test_runstate_accepts_replay_record_mode(conn):
+    run_id = f"replay-record-{int(time.time() * 1000)}-r0"
+    runstate.start(conn, run_id, a_config(mode="replay-record"))
+    assert runstate.exists(conn, run_id)
+    config, status = runstate.load(conn, run_id)
+    assert config.mode == "replay-record" and status == "running"
