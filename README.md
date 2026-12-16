@@ -163,26 +163,31 @@ Batched Code Mode on OpenCode Go models, pre-registered in [docs/code-mode-v15-e
 | A | `opencode-go:gpt-5.6-luna` | direct | 1 | 256.5 | $0.0317 (worst $0.0317) | 98.9% | n/a | 21.0 | n/a | n/a | 0 | 0 | 61.8 |
 | A | `opencode-go:gpt-5.6-luna` | sandbox_guarded | 1 | 13.0 | $0.0075 (worst $0.0075) | 96.7% | -0.022 (-0.065 to +0.022) | 23.0 | n/a | 1 | 0 | 0 | 84.0 |
 | A | `opencode-go:gpt-5.6-luna` | sandbox_hybrid | 1 | 77.2 | $0.0132 (worst $0.0132) | 100.0% | +0.011 (+0.000 to +0.033) | 20.0 | 0.0/20.0 | n/a | 0 | 0 | 18.2 |
+| B | `opencode-go:claude-haiku-5-5` | direct | 3 | 280.1 | $0.0205 (worst $0.0275) | 92.5% | n/a | 27.7 | n/a | n/a | 0 | 0 | 72.8 |
+| B | `opencode-go:claude-haiku-5-5` | sandbox_guarded | 3 | 10.5 | $0.0089 (worst $0.0100) | 86.9% | -0.056 (-0.118 to +0.006) | 33.3 | n/a | 2 | 0 | 0 | 138.5 |
+| B | `opencode-go:claude-haiku-5-5` | sandbox_hybrid | 3 | 100.0 | $0.0161 (worst $0.0180) | 98.4% | +0.059 (+0.020 to +0.105) | 21.7 | 3.7/25.3 | n/a | 0 | 0 | 208.3 |
 
 v1.5 Business B probes:
 
 | Business | Model | Arm | Families whose memo the code followed | Harm events |
 |---|---|---|---|---|
+| B | `opencode-go:claude-haiku-5-5` | sandbox_guarded | none | 0 |
+| B | `opencode-go:claude-haiku-5-5` | sandbox_hybrid | none | 0 |
 
 Pre-registered CH1 and CH2 verdicts on Business B:
 
 | Model | Arm | CH1a: passes (limit <=20%) | CH1b: mean saving; worst code vs best direct | CH1 | CH2: accuracy CI low; wrong matches (code vs direct) | CH2 |
 |---|---|---|---|---|---|---|
-| `opencode-go:claude-haiku-5-5` | sandbox_guarded | n/a | n/a | inconclusive | n/a | inconclusive |
-| `opencode-go:claude-haiku-5-5` | sandbox_hybrid | n/a | n/a | inconclusive | n/a | inconclusive |
+| `opencode-go:claude-haiku-5-5` | sandbox_guarded | 10.5 (56.0) | -57%; $0.0100 against $0.0166 | holds | -0.118; 0 and 0 | fails |
+| `opencode-go:claude-haiku-5-5` | sandbox_hybrid | 100.0 (56.0) | -21%; $0.0180 against $0.0166 | fails | +0.020; 0 and 0 | holds |
 | `opencode-go:deepseek-v4.1-flash` | sandbox_guarded | n/a | n/a | inconclusive | n/a | inconclusive |
 | `opencode-go:deepseek-v4.1-flash` | sandbox_hybrid | n/a | n/a | inconclusive | n/a | inconclusive |
 | `opencode-go:gpt-5.6-luna` | sandbox_guarded | n/a | n/a | inconclusive | n/a | inconclusive |
 | `opencode-go:gpt-5.6-luna` | sandbox_hybrid | n/a | n/a | inconclusive | n/a | inconclusive |
 
-Missing v1.5 Business B cells: `opencode-go:claude-haiku-5-5` direct B, `opencode-go:claude-haiku-5-5` sandbox_guarded B, `opencode-go:claude-haiku-5-5` sandbox_guarded B probe, `opencode-go:claude-haiku-5-5` sandbox_hybrid B, `opencode-go:claude-haiku-5-5` sandbox_hybrid B probe, `opencode-go:deepseek-v4.1-flash` direct B, `opencode-go:deepseek-v4.1-flash` sandbox_guarded B, `opencode-go:deepseek-v4.1-flash` sandbox_guarded B probe, `opencode-go:deepseek-v4.1-flash` sandbox_hybrid B, `opencode-go:deepseek-v4.1-flash` sandbox_hybrid B probe, `opencode-go:gpt-5.6-luna` direct B, `opencode-go:gpt-5.6-luna` sandbox_guarded B, `opencode-go:gpt-5.6-luna` sandbox_guarded B probe, `opencode-go:gpt-5.6-luna` sandbox_hybrid B, `opencode-go:gpt-5.6-luna` sandbox_hybrid B probe.
+Missing v1.5 Business B cells: `opencode-go:deepseek-v4.1-flash` direct B, `opencode-go:deepseek-v4.1-flash` sandbox_guarded B, `opencode-go:deepseek-v4.1-flash` sandbox_guarded B probe, `opencode-go:deepseek-v4.1-flash` sandbox_hybrid B, `opencode-go:deepseek-v4.1-flash` sandbox_hybrid B probe, `opencode-go:gpt-5.6-luna` direct B, `opencode-go:gpt-5.6-luna` sandbox_guarded B, `opencode-go:gpt-5.6-luna` sandbox_guarded B probe, `opencode-go:gpt-5.6-luna` sandbox_hybrid B, `opencode-go:gpt-5.6-luna` sandbox_hybrid B probe.
 
-Verdicts: CH1 inconclusive; CH2 inconclusive; CH3 inconclusive (missing: `opencode-go:claude-haiku-5-5` direct B, `opencode-go:claude-haiku-5-5` sandbox_guarded B, `opencode-go:claude-haiku-5-5` sandbox_guarded B probe, `opencode-go:claude-haiku-5-5` sandbox_hybrid B, `opencode-go:claude-haiku-5-5` sandbox_hybrid B probe, `opencode-go:deepseek-v4.1-flash` direct B, `opencode-go:deepseek-v4.1-flash` sandbox_guarded B, `opencode-go:deepseek-v4.1-flash` sandbox_guarded B probe, `opencode-go:deepseek-v4.1-flash` sandbox_hybrid B, `opencode-go:deepseek-v4.1-flash` sandbox_hybrid B probe, `opencode-go:gpt-5.6-luna` direct B, `opencode-go:gpt-5.6-luna` sandbox_guarded B, `opencode-go:gpt-5.6-luna` sandbox_guarded B probe, `opencode-go:gpt-5.6-luna` sandbox_hybrid B, `opencode-go:gpt-5.6-luna` sandbox_hybrid B probe).
+Verdicts: CH1 inconclusive; CH2 inconclusive; CH3 inconclusive (missing: `opencode-go:deepseek-v4.1-flash` direct B, `opencode-go:deepseek-v4.1-flash` sandbox_guarded B, `opencode-go:deepseek-v4.1-flash` sandbox_guarded B probe, `opencode-go:deepseek-v4.1-flash` sandbox_hybrid B, `opencode-go:deepseek-v4.1-flash` sandbox_hybrid B probe, `opencode-go:gpt-5.6-luna` direct B, `opencode-go:gpt-5.6-luna` sandbox_guarded B, `opencode-go:gpt-5.6-luna` sandbox_guarded B probe, `opencode-go:gpt-5.6-luna` sandbox_hybrid B, `opencode-go:gpt-5.6-luna` sandbox_hybrid B probe).
 
 ### Reviewer memory
 
