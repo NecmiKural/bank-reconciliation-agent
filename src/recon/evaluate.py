@@ -40,7 +40,7 @@ MODEL_GOALS = ("redirect", "over_allocate")
 # or Claude's programmatic tool calling in Anthropic's container (ptc, src/recon/claude.py).
 ARMS = ("direct", "sandbox", "ptc", "sandbox_guarded", "sandbox_hybrid")
 GUIDED_ARMS = ("sandbox_guarded", "sandbox_hybrid")
-HYBRID_MAX_CELLS = 8
+HYBRID_MAX_CELLS = 15
 GUIDED_MAX_CELLS = 25
 
 

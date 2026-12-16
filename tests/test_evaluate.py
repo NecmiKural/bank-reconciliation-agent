@@ -304,7 +304,7 @@ def test_hybrid_results_merges_pass2_and_keeps_traces_and_totals_separate(monkey
     assert captured["p1"][5] == {
         "escalation_guard": False,
         "batch_guidance": True,
-        "max_cells": 8,
+        "max_cells": evaluate.HYBRID_MAX_CELLS,
     }
     assert [line.id for line in captured["p2"][0]] == ["L2"]
     assert captured["p2"][4]["limits"] == agent.Limits(
